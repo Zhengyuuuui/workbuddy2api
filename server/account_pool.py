@@ -1,6 +1,6 @@
 """多账号池：账号管理、每日签到、每账号 Bridge 限额（每日 token / 请求上限）。
 
-设计参考自 WorkBuddy2API-Hub 的多账号做法，按本仓库的轻量单文件风格精简：
+按本仓库的轻量单文件风格实现：
 
 - 账号凭证按账号分文件存放（0600），账号元数据集中在 accounts.json。
 - 首次启动自动把旧的单账号 session 导入为 default 账号，不破坏既有用法。
@@ -184,7 +184,7 @@ def is_rate_limit_error(text: str | None) -> bool:
 def classify_checkin(code: Any, msg: Any) -> str:
     """把签到回执归类为 checked / already / pending / failed。
 
-    参考 WorkBuddy2API-Hub 的判定顺序：pending → failed → already → checked。
+    判定顺序：pending → failed → already → checked。
     - 「请求处理中 / 请勿重复操作」明确未签成（pending），不能写已签到。
     - 「签到失败」优先于「已签到」（如「签到失败，已签到天数不足 7 天」）。
     - code=0 + 「今天已签到」是 already 而不是本次成功。
@@ -516,6 +516,7 @@ class AccountPool:
             pass
         available = bool(acc.enabled and acc.client is not None and not blocked)
         return {
+            "client_loaded": acc.client is not None,
             "id": acc.id,
             "label": acc.label or info.get("nickname") or acc.id,
             "realm": self.realm,

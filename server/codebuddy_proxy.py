@@ -1990,9 +1990,11 @@ async def stream_upstream(
                     endpoint = client.endpoint
                     model = body.get("model", "")
                     retry_after: int | None = None
-                    if resp.status_code == 429:
+                    if resp.status_code == 429 or is_rate_limit_error(error_text):
+                        # 上游限频不一定用 429：6004 有时夹在 400/403 响应里。
+                        # 只要识别出限频文案就冷却该账号（多账号池会换号）。
                         reset_at = UpstreamCircuitBreaker.parse_reset_at(error_text)
-                        state.breaker_trip(endpoint, model, reset_at, reason="upstream 429 rate limit")
+                        state.breaker_trip(endpoint, model, reset_at, reason="upstream rate limit")
                         if account is not None:
                             state.pool.note_rate_limit(account.id, error_text)
                         if reset_at is None:
@@ -2458,15 +2460,17 @@ async def collect_upstream(
                     error_text = error_body.decode("utf-8", "replace")
                     endpoint = client.endpoint
                     model = body.get("model", "")
-                    if resp.status_code == 429:
+                    if resp.status_code == 429 or is_rate_limit_error(error_text):
+                        # 限频可能以 400/403 夹带 6004 文案出现。统一按 429 抛出，
+                        # 让 forward_chat 的多账号 failover 能换下一个账号重试。
                         reset_at = UpstreamCircuitBreaker.parse_reset_at(error_text)
-                        state.breaker_trip(endpoint, model, reset_at, reason="upstream 429 rate limit")
+                        state.breaker_trip(endpoint, model, reset_at, reason="upstream rate limit")
                         if account is not None:
                             state.pool.note_rate_limit(account.id, error_text)
                         if reset_at is None:
                             reset_at = time.time() + 300.0
                         raise HTTPException(status_code=429, detail={"error": {
-                            "message": error_text[:500] or "upstream rate limited (429)",
+                            "message": error_text[:500] or "upstream rate limited",
                             "type": "upstream_error",
                             "code": 429,
                             "retry_after": max(1, math.ceil(reset_at - time.time())),
