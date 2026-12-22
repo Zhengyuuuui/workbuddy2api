@@ -46,6 +46,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 import uvicorn
 from dsml_parser import DSMLStreamBuffer, parse_all_tool_calls, remove_all_tool_call_markers
@@ -54,6 +55,7 @@ from codebuddy_client_demo import CodeBuddyClient, CodeBuddyError
 from account_pool import (
     AccountPool,
     AccountPoolError,
+    fetch_credits_for_client,
     is_rate_limit_error,
 )
 
@@ -408,6 +410,14 @@ class ProxyState:
 # ============================================================================
 
 app = FastAPI(title="CodeBuddy Proxy (FastAPI)", version="2.0")
+# Web Console 跑在 8787，同时需要访问 8788（另一个 realm）的 /api/* 做双域聚合。
+# 只放行本机回环来源，不对外暴露。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # 全局状态（在 main() 中初始化）
 proxy_state: ProxyState | None = None
@@ -1505,16 +1515,41 @@ def _parse_credits_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 async def _fetch_credits(state: ProxyState) -> dict[str, Any]:
-    """调用计费接口；403（国内 code 10085）或网络错误时返回 unavailable 结果。"""
-    url = state.client.endpoint + "/billing/meter/get-user-resource"
+    """调用计费接口；403（国内 code 10085）或网络错误时返回 unavailable 结果。
+
+    国内版必须走 https://www.codebuddy.cn/billing/meter/get-user-resource 的
+    /v2 前缀（/v2/billing/meter/get-user-resource），且缺 User-Agent:
+    CodeBuddy/... + X-Client-Platform: web 时上游会返回 403 code 10085 / 401。
+    """
     fetched_at = int(time.time())
+    pool = getattr(state, "pool", None)
+    # 多账号模式下，state.client 可能只是旧的默认 session（重新登录后已失效）；
+    # 优先取号池里第一个启用的账号的 client。
+    auth_client = state.client
+    if pool is not None:
+        for acc in (getattr(pool, "accounts", None) or []):
+            c = getattr(acc, "client", None)
+            if c is not None and getattr(acc, "enabled", True):
+                auth_client = c
+                break
+    realm = getattr(pool, "realm", None)
+    endpoint = str(getattr(auth_client, "endpoint", "") or "")
+    platform = str(getattr(auth_client, "platform", "") or "")
+    if realm not in ("cn", "globe"):
+        realm = "globe" if ("workbuddy.ai" in endpoint or platform == "workbuddy-ai") else "cn"
+    if realm == "cn":
+        cfg = getattr(pool, "cfg", None) or {}
+        base = str(cfg.get("billing_base") or "https://www.codebuddy.cn").rstrip("/")
+        url = base + "/v2/billing/meter/get-user-resource"
+        headers = {**auth_client.auth_headers(), "Content-Type": "application/json",
+                   "Accept": "application/json", "User-Agent": "CodeBuddy/1.0.0",
+                   "X-Client-Platform": "web"}
+    else:
+        url = auth_client.endpoint + "/billing/meter/get-user-resource"
+        headers = {**auth_client.auth_headers(), "Content-Type": "application/json"}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, read=30.0), trust_env=False) as client:
-            resp = await client.post(
-                url,
-                headers={**state.client.auth_headers(), "Content-Type": "application/json"},
-                json={},
-            )
+            resp = await client.post(url, headers=headers, json={})
     except httpx.HTTPError as exc:
         return {"available": False, "status": "unavailable", "error": str(exc)[:200],
                 "fetched_at": fetched_at}
@@ -2854,6 +2889,13 @@ async def api_accounts():
         "realm_label": state.pool.cfg["label"],
         "accounts": state.pool.public_accounts(),
     }
+
+
+@app.get("/api/credits")
+async def api_credits(refresh: int = 0):
+    """每个账号的余额（积分）。结果在账号池内缓存 120 秒，?refresh=1 强制刷新。"""
+    state = get_state()
+    return await asyncio.to_thread(state.pool.fetch_all_credits, refresh=bool(refresh))
 
 
 @app.post("/api/accounts")

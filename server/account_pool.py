@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
@@ -181,6 +182,129 @@ def is_rate_limit_error(text: str | None) -> bool:
     ))
 
 
+# ============================================================================
+# 账户余额（积分）
+# ============================================================================
+
+CREDITS_PATHS: dict[str, str] = {
+    "cn": "/v2/billing/meter/get-user-resource",
+    "globe": "/billing/meter/get-user-resource",
+}
+
+
+def parse_credits_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """解析 billing/meter/get-user-resource 响应 → 套餐明细 + 汇总；无 Accounts 返回 None。"""
+    if not isinstance(payload, dict):
+        return None
+    accounts_raw = payload.get("Accounts")
+    if accounts_raw is None and isinstance(payload.get("data"), dict):
+        d = payload["data"]
+        accounts_raw = d.get("Accounts")
+        if accounts_raw is None and isinstance(d.get("Response"), dict):
+            resp = d["Response"]
+            if isinstance(resp.get("Data"), dict):
+                accounts_raw = resp["Data"].get("Accounts")
+    if not isinstance(accounts_raw, list) or not accounts_raw:
+        return None
+
+    def _f(v: Any) -> float:
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    items = []
+    total_remain = 0.0
+    total_size = 0.0
+    for a in accounts_raw:
+        if not isinstance(a, dict):
+            continue
+        remain = _f(a.get("CapacityRemainPrecise"))
+        size = _f(a.get("CapacitySizePrecise"))
+        total_remain += remain
+        total_size += size
+        cycle = a.get("CycleEndTime")
+        items.append({
+            "PackageName": a.get("PackageName"),
+            "CapacityRemainPrecise": remain,
+            "CapacitySizePrecise": size,
+            "CycleEndTime": str(cycle) if cycle is not None else None,
+        })
+    usage_ratio = ((total_size - total_remain) / total_size) if total_size > 0 else 0.0
+    usage_ratio = max(0.0, min(1.0, usage_ratio))
+    return {
+        "accounts": items,
+        "total_remain": round(total_remain, 4),
+        "total_size": round(total_size, 4),
+        "used": round(total_size - total_remain, 4),
+        "usage_ratio": round(usage_ratio, 4),
+    }
+
+
+def fetch_credits_for_client(client: Any, realm: str | None = None,
+                             timeout: float = 15.0) -> dict[str, Any]:
+    """同步拉取单个账号的余额（积分）。
+
+    - 海外版：POST {billing_base}/billing/meter/get-user-resource（原先即可用）
+    - 国内版：POST {billing_base}/v2/billing/meter/get-user-resource，且必须带
+      User-Agent: CodeBuddy/1.0.0 + X-Client-Platform: web，否则 APISIX 会回
+      403 code 10085 / 401。
+    """
+    fetched_at = int(time.time())
+    session = (getattr(client, "session", None) or {}) if client else {}
+    auth = session.get("auth") or {}
+    if not auth.get("accessToken"):
+        return {"available": False, "status": "unavailable", "error": "缺少 accessToken",
+                "fetched_at": fetched_at}
+    if realm not in REALM_CONFIGS:
+        endpoint = str(getattr(client, "endpoint", "") or "")
+        platform = str(getattr(client, "platform", "") or "")
+        realm = "globe" if ("workbuddy.ai" in endpoint or platform == "workbuddy-ai") else "cn"
+    cfg = REALM_CONFIGS[realm]
+    url = cfg["billing_base"].rstrip("/") + CREDITS_PATHS.get(realm, CREDITS_PATHS["globe"])
+    headers: dict[str, str] = {}
+    auth_headers = getattr(client, "auth_headers", None)
+    if callable(auth_headers):
+        try:
+            headers.update(auth_headers())
+        except Exception:
+            pass
+    profile = session.get("account") or {}
+    token = str(auth.get("accessToken") or "")
+    headers.setdefault("Authorization", "Bearer " + token)
+    if profile.get("uid"):
+        headers.setdefault("X-User-Id", str(profile["uid"]))
+    if auth.get("domain"):
+        headers.setdefault("X-Domain", str(auth["domain"]))
+    headers.update({
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    })
+    if realm == "cn":
+        headers["User-Agent"] = "CodeBuddy/1.0.0"
+        headers["X-Client-Platform"] = "web"
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout, read=timeout + 5), trust_env=False) as hc:
+            resp = hc.post(url, headers=headers, json={})
+    except Exception as exc:
+        return {"available": False, "status": "unavailable",
+                "error": f"{type(exc).__name__}: {exc}"[:200], "fetched_at": fetched_at}
+    text = resp.text[:500]
+    if resp.status_code != 200:
+        return {"available": False, "status": "unavailable", "http_status": resp.status_code,
+                "detail": text, "fetched_at": fetched_at}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"available": False, "status": "unavailable", "http_status": resp.status_code,
+                "detail": text, "fetched_at": fetched_at}
+    parsed = parse_credits_payload(payload)
+    if parsed is None:
+        return {"available": False, "status": "unavailable", "http_status": resp.status_code,
+                "detail": text, "fetched_at": fetched_at}
+    return {"available": True, "status": "ok", **parsed, "fetched_at": fetched_at}
+
+
 def classify_checkin(code: Any, msg: Any) -> str:
     """把签到回执归类为 checked / already / pending / failed。
 
@@ -311,6 +435,9 @@ class AccountPool:
         self._stop_event = threading.Event()
         self._last_scheduler_run: str | None = None
         self._last_scheduler_summary: list[dict[str, Any]] | None = None
+        self._credits_cache: dict[str, dict[str, Any]] = {}
+        self._credits_fetched_at: float = 0.0
+        self._credits_lock = threading.Lock()
         if persist and self.path is not None:
             self._load()
 
@@ -407,8 +534,20 @@ class AccountPool:
             # 旧 session 可能是唯一凭证：确保凭证路径可解析
             existing.session_file = legacy or existing.session_file
             return
+        def _uid_of(c: Any) -> str:
+            sess = getattr(c, "session", None) or {}
+            prof = sess.get("account") or {}
+            tok = (sess.get("auth") or {}).get("accessToken")
+            return str(prof.get("uid") or _jwt_claims(tok).get("sub") or "").strip()
+
         session = getattr(client, "session", None) or {}
-        if (session.get("auth") or {}).get("accessToken"):
+        token = (session.get("auth") or {}).get("accessToken")
+        legacy_uid = _uid_of(client)
+        # 同一 uid 已在号池里（例如重新登录后保存成独立账号），不要再用旧的
+        # --session-file 重复导入一个 default 账号。
+        if legacy_uid and any(_uid_of(a.client) == legacy_uid for a in self.accounts):
+            return
+        if token:
             acc_id = "default"
             suffix = 2
             while any(a.id == acc_id for a in self.accounts):
@@ -547,6 +686,7 @@ class AccountPool:
             "last_checkin_result": acc.last_checkin_result,
             "last_checkin_detail": acc.last_checkin_detail,
             "checkin_checked_today": self._checked_today(acc),
+            "credits": self._credits_cache.get(acc.id),
             "created_at": acc.created_at,
             "session_file": session_file,
         }
@@ -1184,6 +1324,47 @@ class AccountPool:
                 }
                 for r in results
             ]
+
+    # ------------------------------------------------------------------ 每个账号余额
+
+    def fetch_all_credits(self, *, refresh: bool = False, ttl: float = 120.0) -> dict[str, Any]:
+        """并发拉取所有账号余额；结果缓存 ttl 秒，refresh=True 强制刷新。"""
+        now = time.time()
+        with self._credits_lock:
+            if (not refresh and self._credits_cache
+                    and (now - self._credits_fetched_at) < ttl):
+                return {
+                    "realm": self.realm,
+                    "credits": {k: dict(v) for k, v in self._credits_cache.items()},
+                    "fetched_at": int(self._credits_fetched_at),
+                    "cached": True,
+                }
+            with self._lock:
+                items = [(a.id, a.client) for a in self.accounts]
+            results: dict[str, dict[str, Any]] = {}
+            futures = {}
+            with ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as ex:
+                for aid, client in items:
+                    if client is None:
+                        results[aid] = {"available": False, "status": "unavailable",
+                                        "error": "客户端未加载", "fetched_at": int(now)}
+                        continue
+                    futures[ex.submit(fetch_credits_for_client, client, self.realm)] = aid
+                for fut, aid in futures.items():
+                    try:
+                        results[aid] = fut.result()
+                    except Exception as exc:
+                        results[aid] = {"available": False, "status": "unavailable",
+                                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                                        "fetched_at": int(time.time())}
+            self._credits_cache = results
+            self._credits_fetched_at = time.time()
+            return {
+                "realm": self.realm,
+                "credits": {k: dict(v) for k, v in results.items()},
+                "fetched_at": int(self._credits_fetched_at),
+                "cached": False,
+            }
 
     # ------------------------------------------------------------------ 汇总
 

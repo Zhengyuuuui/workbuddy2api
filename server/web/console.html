@@ -10,7 +10,7 @@
     --bg:#f3f5f9;
     --bg-veil:radial-gradient(1100px 460px at 12% -12%, #e6ecff 0%, transparent 62%);
     --surface:#ffffff; --surface-2:#f6f8fb; --surface-3:#eceff5;
-    --text:#0f141b; --text-2:#535d6c; --text-3:#8a94a3;
+    --text:#0f141b; --text-2:#535d6c; --text-3:#8a94a3; --muted:#8a94a3;
     --line:#e1e6ee; --line-2:#cfd7e3;
     --field:#ffffff; --field-line:#cfd7e3;
     --brand:#2f62f0; --brand-2:#254fd0; --brand-ink:#ffffff; --brand-soft:#e9f0ff;
@@ -28,7 +28,7 @@
     --bg:#0a0d12;
     --bg-veil:radial-gradient(1100px 460px at 12% -12%, #16213a 0%, transparent 62%);
     --surface:#131922; --surface-2:#19202b; --surface-3:#212a37;
-    --text:#e8edf5; --text-2:#a3aebe; --text-3:#78849a;
+    --text:#e8edf5; --text-2:#a3aebe; --text-3:#78849a; --muted:#78849a;
     --line:#222b38; --line-2:#2e3949;
     --field:#0e141c; --field-line:#2e3949;
     --brand:#7da3ff; --brand-2:#9ab8ff; --brand-ink:#08111f; --brand-soft:#182238;
@@ -565,6 +565,15 @@
         <button data-mode="paste">粘贴 session JSON</button>
       </div>
 
+      <div class="field">
+        <label class="f">账号所属区域（保存到对应网关的号池）</label>
+        <div class="seg" id="addRealmSeg" role="group">
+          <button type="button" data-realm="cn" class="active">国内版 CN（8787）</button>
+          <button type="button" data-realm="globe">海外版 Globe（8788）</button>
+        </div>
+        <div class="hint">两个网关各有独立账号池；控制台会聚合展示，但登录 / 保存时按这里选择的区域写入。</div>
+      </div>
+
       <div id="addLoginPane">
         <div class="banner info">
           点击「开始登录」后会调用官方 OAuth 并打开浏览器；浏览器完成授权后这里会自动保存新账号并刷新列表。
@@ -627,6 +636,7 @@
     </div>
     <div class="modal-body">
       <input type="hidden" id="editId">
+      <input type="hidden" id="editRealm">
       <div class="field">
         <label class="f">显示名称</label>
         <input type="text" id="editLabel" placeholder="账号备注名">
@@ -683,6 +693,19 @@
     return s.length >= 16 ? s.slice(5, 16) : s;
   };
 
+  // ---------------- 双域网关（CN 8787 / Globe 8788） ----------------
+  const PORT_FOR_REALM = { cn: "8787", globe: "8788" };
+  const REALM_SHORT = { cn: "CN", globe: "Globe" };
+  const REALM_LABEL = { cn: "国内版", globe: "海外版" };
+  const LOCAL_REALM = String(window.location.port || "80") === "8788" ? "globe" : "cn";
+  function realmBase(realm) {
+    const port = PORT_FOR_REALM[realm] || (window.location.port || "80");
+    const h = window.location.hostname;
+    const host = (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]") ? h : "127.0.0.1";
+    return `${window.location.protocol}//${host}:${port}`;
+  }
+  function accKey(a) { return `${a.realm || "cn"}:${a.id}`; }
+
   // ---------------- 外观主题（与 doubao2api 控制台同款三段式切换） ----------------
   const THEME_KEY = "workbuddy2api.console.theme";
   const prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
@@ -707,8 +730,13 @@
   let currentPage = "overview";
   let overviewCache = null;
   let accountsCache = [];
+  let realmAccounts = { cn: [], globe: [] };
+  let realmOverviews = { cn: null, globe: null };
+  let realmErrors = { cn: null, globe: null };
+  let creditsCache = {};
   let loginPollTimer = null;
   let currentLoginState = null;
+  let addRealm = "cn";
 
   function toast(msg, kind="ok", ms=3200) {
     const el = document.createElement("div");
@@ -720,9 +748,10 @@
   }
 
   async function api(path, opts={}) {
-    const res = await fetch(path, Object.assign({
-      headers: opts.body ? {"Content-Type":"application/json"} : {},
-    }, opts));
+    const { base = "", ...rest } = opts;
+    const res = await fetch((base || "") + path, Object.assign({
+      headers: rest.body ? {"Content-Type":"application/json"} : {},
+    }, rest));
     let data = null;
     try { data = await res.json(); } catch (_) { data = null; }
     if (!res.ok) {
@@ -731,12 +760,15 @@
     }
     return data;
   }
+  function apiRealm(realm, path, opts={}) {
+    return api(path, Object.assign({}, opts, { base: realm === LOCAL_REALM ? "" : realmBase(realm) }));
+  }
 
   function switchPage(page) {
     currentPage = page;
     $$(".nav").forEach(n => n.classList.toggle("active", n.dataset.page === page));
     $$(".page").forEach(p => p.classList.toggle("active", p.id === `page-${page}`));
-    if (page === "overview") { loadOverview(); loadAccounts(); }
+    if (page === "overview") loadOverview();
     if (page === "accounts") loadAccounts();
     if (page === "checkin") loadCheckin();
     if (page === "logs") loadLogs();
@@ -745,17 +777,46 @@
   $$(".nav").forEach(n => n.addEventListener("click", () => switchPage(n.dataset.page)));
 
   // ------------------------------------------------------------------ 概览
+  function fmtCredits(n) {
+    n = Number(n || 0);
+    return Number.isInteger(n) ? String(n) : n.toFixed(2);
+  }
+  function creditsCell(a) {
+    const c = a.credits;
+    if (!c) return `<span class="chip">…</span>`;
+    if (!c.available) {
+      const tip = c.error || (c.http_status ? `HTTP ${c.http_status}` : "") || c.detail || "";
+      return `<span class="chip" title="${esc(tip)}">不可用</span>`;
+    }
+    const remain = Number(c.total_remain || 0);
+    const size = Number(c.total_size || 0);
+    const used = Number(c.used != null ? c.used : (size - remain));
+    const pct = Math.round((c.usage_ratio || 0) * 100);
+    const cls = pct >= 95 ? "bad" : (pct >= 80 ? "warn" : "ok");
+    const pkgCount = (c.accounts || []).length;
+    return `<span class="chip ${cls}">${esc(fmtCredits(remain))} 积分</span>
+      <div style="font-size:11px;color:var(--muted);margin-top:2px">共 ${esc(fmtCredits(size))} · 已用 ${esc(fmtCredits(used))}${pkgCount ? ` · ${pkgCount} 个套餐` : ""}</div>`;
+  }
+  function realmChip(realm) {
+    const cls = realm === "globe" ? "purple" : "blue";
+    return `<span class="chip ${cls}">${esc(REALM_SHORT[realm] || realm || "CN")}</span>`;
+  }
   function renderOverviewAccounts() {
     const box = $("#overviewAccounts");
-    if (!accountsCache.length) {
+    const offline = ["cn", "globe"].filter(r => realmErrors[r] && !(realmAccounts[r] || []).length);
+    if (!accountsCache.length && !offline.length) {
       box.innerHTML = `<div class="empty"><div class="big">◉</div>还没有账号，点击右上「添加账号」开始</div>`;
       return;
     }
-    box.innerHTML = `<div class="tbl-wrap"><table>
-      <thead><tr><th>账号</th><th>状态</th><th>今日用量</th><th>Token 有效期</th><th>最近签到</th></tr></thead>
+    const offlineHtml = offline.map(r => `<div class="empty" style="padding:14px 16px">${esc(REALM_LABEL[r])}网关（${PORT_FOR_REALM[r]}）不可达：${esc(realmErrors[r] || "")}</div>`).join("");
+    if (!accountsCache.length) { box.innerHTML = offlineHtml; return; }
+    box.innerHTML = offlineHtml + `<div class="tbl-wrap"><table>
+      <thead><tr><th>账号</th><th>区域</th><th>余额</th><th>状态</th><th>今日用量</th><th>Token 有效期</th><th>最近签到</th></tr></thead>
       <tbody>${accountsCache.map(a => `
         <tr class="row-hover">
           <td><strong>${esc(a.label)}</strong><div class="mono" style="color:var(--muted);font-size:11px">${esc(a.uid || a.id)}</div></td>
+          <td>${realmChip(a.realm)}</td>
+          <td>${creditsCell(a)}</td>
           <td>${accountStatusChips(a).slice(0,2).join(" ")}</td>
           <td style="font-variant-numeric:tabular-nums">${fmtNum(a.usage.tokens_today)} tok · ${a.usage.requests_today} req</td>
           <td>${tokenExpiryCell(a)}</td>
@@ -802,43 +863,78 @@
     </div>`;
   }
 
-  async function loadAccounts() {
+  async function loadRealmCredits(realm, force=false) {
     try {
-      const d = await api("/api/accounts");
-      accountsCache = d.accounts || [];
-      renderAccounts();
-    } catch (err) {
-      toast(`加载账号失败：${err.message}`, "bad");
-    }
+      const d = await apiRealm(realm, `/api/credits${force ? "?refresh=1" : ""}`);
+      Object.entries(d.credits || {}).forEach(([id, c]) => { creditsCache[`${realm}:${id}`] = c; });
+    } catch (_) { /* 余额接口失败不影响账号展示 */ }
+  }
+
+  async function loadAccounts(forceCredits=false) {
+    const realms = ["cn", "globe"];
+    await Promise.allSettled(realms.map(async (realm) => {
+      try {
+        const d = await apiRealm(realm, "/api/accounts");
+        realmAccounts[realm] = (d.accounts || []).map(a => ({...a, realm: a.realm || realm}));
+        realmErrors[realm] = null;
+      } catch (err) {
+        realmErrors[realm] = err.message || String(err);
+      }
+    }));
+    const rebuild = () => {
+      accountsCache = [...realmAccounts.cn, ...realmAccounts.globe].map(a => ({
+        ...a, realm: a.realm || "cn",
+        credits: creditsCache[accKey(a)] || a.credits || null,
+      }));
+    };
+    rebuild();
+    renderAccounts();
+    renderOverviewAccounts();
+    await Promise.allSettled(realms.map(r => loadRealmCredits(r, forceCredits)));
+    rebuild();
+    renderAccounts();
+    renderOverviewAccounts();
+  }
+
+  function findAccount(id, realm) {
+    return accountsCache.find(a => a.id === id && (!realm || a.realm === realm))
+        || accountsCache.find(a => a.id === id);
   }
 
   function renderAccounts() {
     const grid = $("#accountsGrid");
+    const offline = ["cn", "globe"].filter(r => realmErrors[r] && !(realmAccounts[r] || []).length);
+    const offlineHtml = offline.map(r => `<div class="card" style="grid-column:1/-1"><div class="empty">${esc(REALM_LABEL[r])}网关（${PORT_FOR_REALM[r]}）离线：${esc(realmErrors[r] || "")}</div></div>`).join("");
     if (!accountsCache.length) {
-      grid.innerHTML = `<div class="card" style="grid-column:1/-1"><div class="empty"><div class="big">◉</div>还没有账号<br><span style="font-size:12px">点击右上「添加账号」，支持浏览器授权登录或粘贴 session JSON</span></div></div>`;
+      grid.innerHTML = offlineHtml + `<div class="card" style="grid-column:1/-1"><div class="empty"><div class="big">◉</div>还没有账号<br><span style="font-size:12px">点击右上「添加账号」，支持浏览器授权登录或粘贴 session JSON</span></div></div>`;
       return;
     }
-    grid.innerHTML = accountsCache.map(a => {
+    grid.innerHTML = offlineHtml + accountsCache.map(a => {
+      const realm = a.realm || "cn";
       const initial = (a.label || a.nickname || "A").trim().slice(0,1).toUpperCase();
       const chips = accountStatusChips(a).join(" ");
-      return `<div class="acc ${a.enabled ? "" : "disabled"}" data-id="${esc(a.id)}">
+      return `<div class="acc ${a.enabled ? "" : "disabled"}" data-id="${esc(a.id)}" data-realm="${esc(realm)}">
         <div class="acc-top">
           <div class="avatar">${esc(initial)}</div>
           <div style="min-width:0;flex:1">
-            <div class="acc-name">${esc(a.label)} ${chips}</div>
+            <div class="acc-name">${esc(a.label)} ${realmChip(realm)} ${chips}</div>
             <div class="acc-sub">${esc(a.nickname || a.uid || a.id)} · <span class="mono">${esc(a.session_file || "")}</span></div>
           </div>
           <div class="acc-actions">
-            <button class="btn sm" data-act="checkin" data-id="${esc(a.id)}" title="立即签到">签到</button>
-            <button class="btn sm" data-act="edit" data-id="${esc(a.id)}">编辑</button>
-            <button class="btn sm danger" data-act="delete" data-id="${esc(a.id)}">删除</button>
+            <button class="btn sm" data-act="checkin" data-id="${esc(a.id)}" data-realm="${esc(realm)}" title="立即签到">签到</button>
+            <button class="btn sm" data-act="edit" data-id="${esc(a.id)}" data-realm="${esc(realm)}">编辑</button>
+            <button class="btn sm danger" data-act="delete" data-id="${esc(a.id)}" data-realm="${esc(realm)}">删除</button>
           </div>
         </div>
         <div class="acc-meta">
           <div>
+            <div class="k">账户余额</div>
+            <div class="v">${creditsCell(a)}</div>
+          </div>
+          <div>
             <div class="k">启用状态</div>
             <label class="split" style="gap:6px;cursor:pointer;margin-top:2px">
-              <input type="checkbox" data-act="toggle" data-id="${esc(a.id)}" ${a.enabled ? "checked" : ""} style="width:16px;height:16px">
+              <input type="checkbox" data-act="toggle" data-id="${esc(a.id)}" data-realm="${esc(realm)}" ${a.enabled ? "checked" : ""} style="width:16px;height:16px">
               <span>${a.enabled ? "已启用" : "已停用"}</span>
             </label>
           </div>
@@ -854,6 +950,10 @@
             <div class="k">最近签到</div>
             <div class="v">${checkinCell(a)}</div>
           </div>
+          <div>
+            <div class="k">账号区域</div>
+            <div class="v">${esc(REALM_LABEL[realm] || realm)}（${esc(PORT_FOR_REALM[realm] || "")}）</div>
+          </div>
         </div>
         <div>
           ${limitLine("Token 上限", a.usage.tokens_today, a.daily_token_limit, "tok")}
@@ -867,14 +967,14 @@
   document.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-act]");
     if (!btn) return;
-    const act = btn.dataset.act, id = btn.dataset.id;
-    if (act === "edit") return openEditModal(accountsCache.find(a => a.id === id));
+    const act = btn.dataset.act, id = btn.dataset.id, realm = btn.dataset.realm || "cn";
+    if (act === "edit") return openEditModal(findAccount(id, realm));
     if (act === "delete") {
-      const acc = accountsCache.find(a => a.id === id);
+      const acc = findAccount(id, realm);
       if (!acc) return;
-      if (!confirm(`确定删除账号「${acc.label}」吗？其 session 文件也会被移除，且不可恢复。`)) return;
+      if (!confirm(`确定删除账号「${acc.label}」（${REALM_SHORT[acc.realm] || acc.realm}）吗？其 session 文件也会被移除，且不可恢复。`)) return;
       try {
-        await api(`/api/accounts/${encodeURIComponent(id)}`, {method:"DELETE"});
+        await apiRealm(acc.realm, `/api/accounts/${encodeURIComponent(id)}`, {method:"DELETE"});
         toast("账号已删除", "ok");
         await loadAccounts(); await loadOverview(false);
       } catch (err) { toast(`删除失败：${err.message}`, "bad"); }
@@ -883,7 +983,7 @@
     if (act === "checkin") {
       btn.disabled = true; btn.innerHTML = `<span class="spin"></span>`;
       try {
-        const r = await api(`/api/accounts/${encodeURIComponent(id)}/checkin`, {method:"POST"});
+        const r = await apiRealm(realm, `/api/accounts/${encodeURIComponent(id)}/checkin`, {method:"POST"});
         const res = r.result || {};
         if (r.ok) toast(`签到成功：${res.msg || res.state || "OK"}`, "ok");
         else toast(`签到未成功：${res.msg || res.error || res.state || "未知原因"}`, "warn", 4800);
@@ -898,7 +998,7 @@
     const el = e.target.closest('input[data-act="toggle"]');
     if (!el) return;
     try {
-      await api(`/api/accounts/${encodeURIComponent(el.dataset.id)}`, {
+      await apiRealm(el.dataset.realm || "cn", `/api/accounts/${encodeURIComponent(el.dataset.id)}`, {
         method:"PATCH", body: JSON.stringify({enabled: el.checked})
       });
       toast(el.checked ? "已启用账号" : "已停用账号", "ok", 1800);
@@ -909,6 +1009,7 @@
   function openEditModal(acc) {
     if (!acc) return;
     $("#editId").value = acc.id;
+    $("#editRealm").value = acc.realm || "cn";
     $("#editLabel").value = acc.label || "";
     $("#editTokenLimit").value = acc.daily_token_limit || 0;
     $("#editReqLimit").value = acc.daily_request_limit || 0;
@@ -916,13 +1017,14 @@
   }
   $("#btnSaveEdit").addEventListener("click", async () => {
     const id = $("#editId").value;
+    const realm = $("#editRealm").value || "cn";
     const payload = {
       label: $("#editLabel").value.trim(),
       daily_token_limit: Number($("#editTokenLimit").value || 0),
       daily_request_limit: Number($("#editReqLimit").value || 0),
     };
     try {
-      await api(`/api/accounts/${encodeURIComponent(id)}`, {method:"PATCH", body: JSON.stringify(payload)});
+      await apiRealm(realm, `/api/accounts/${encodeURIComponent(id)}`, {method:"PATCH", body: JSON.stringify(payload)});
       $("#editModal").classList.remove("open");
       toast("账号设置已保存", "ok");
       await loadAccounts(); await loadOverview(false);
@@ -930,14 +1032,18 @@
   });
 
   // ------------------------------------------------------------------ 添加账号
+  function paintAddRealm(realm) {
+    addRealm = realm === "globe" ? "globe" : "cn";
+    $$("#addRealmSeg button").forEach(b => b.classList.toggle("active", b.dataset.realm === addRealm));
+    const sel = $("#inpLoginPlatform");
+    sel.innerHTML = addRealm === "globe"
+      ? `<option value="workbuddy-ai">workbuddy-ai</option><option value="CLI">CLI</option>`
+      : `<option value="VSCode">VSCode</option><option value="CLI">CLI</option>`;
+  }
   function openAddModal() {
     $("#addModal").classList.add("open");
     resetLoginUI();
-    const realm = overviewCache?.realm || "cn";
-    const sel = $("#inpLoginPlatform");
-    sel.innerHTML = realm === "globe"
-      ? `<option value="workbuddy-ai">workbuddy-ai</option><option value="CLI">CLI</option>`
-      : `<option value="VSCode">VSCode</option><option value="CLI">CLI</option>`;
+    paintAddRealm(LOCAL_REALM);
   }
   $("#btnAddAccount").addEventListener("click", openAddModal);
   $("#btnQuickAdd").addEventListener("click", openAddModal);
@@ -946,6 +1052,7 @@
     $("#addLoginPane").style.display = b.dataset.mode === "login" ? "" : "none";
     $("#addPastePane").style.display = b.dataset.mode === "paste" ? "" : "none";
   }));
+  $$("#addRealmSeg button").forEach(b => b.addEventListener("click", () => paintAddRealm(b.dataset.realm)));
 
   function resetLoginUI() {
     if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
@@ -961,26 +1068,27 @@
     const btn = $("#btnStartLogin");
     btn.disabled = true; btn.innerHTML = `<span class="spin"></span>获取登录链接`;
     $("#loginStatus").textContent = "";
+    const realm = addRealm;
     try {
       const platform = $("#inpLoginPlatform").value;
-      const r = await api("/api/accounts/login", {method:"POST", body: JSON.stringify({platform})});
+      const r = await apiRealm(realm, "/api/accounts/login", {method:"POST", body: JSON.stringify({platform})});
       currentLoginState = r.state;
       $("#inpAuthUrl").value = r.auth_url;
       $("#loginLinkBox").style.display = "";
-      $("#loginStatus").textContent = "等待浏览器完成授权…";
+      $("#loginStatus").textContent = `等待浏览器完成授权（${REALM_LABEL[realm]}）…`;
       btn.textContent = "等待授权…";
       let attempts = 0;
       loginPollTimer = setInterval(async () => {
         attempts++;
         try {
-          const st = await api(`/api/accounts/login/${encodeURIComponent(currentLoginState)}`);
+          const st = await apiRealm(realm, `/api/accounts/login/${encodeURIComponent(currentLoginState)}`);
           if (st.status === "success") {
             clearInterval(loginPollTimer); loginPollTimer = null;
             $("#loginStatus").textContent = `登录成功：${st.nickname || st.uid || ""}`;
-            toast("账号添加成功", "ok");
+            toast(`账号已添加到 ${REALM_LABEL[realm]}号池`, "ok");
             resetLoginUI();
             $("#addModal").classList.remove("open");
-            await loadAccounts(); await loadOverview(false);
+            await loadAccounts(true); await loadOverview(false);
           } else if (st.status === "error" || st.status === "expired" || st.status === "unknown") {
             clearInterval(loginPollTimer); loginPollTimer = null;
             $("#loginStatus").textContent = st.message || "登录失败";
@@ -1015,14 +1123,15 @@
     try { parsed = JSON.parse(raw); }
     catch (err) { status.textContent = `JSON 解析失败：${err.message}`; return; }
     const label = $("#inpPasteLabel").value.trim() || undefined;
+    const realm = addRealm;
     status.textContent = "保存中…";
     try {
-      await api("/api/accounts", {method:"POST", body: JSON.stringify({session: parsed, label})});
+      await apiRealm(realm, "/api/accounts", {method:"POST", body: JSON.stringify({session: parsed, label})});
       status.textContent = "已保存";
-      toast("账号添加成功", "ok");
+      toast(`账号已添加到 ${REALM_LABEL[realm]}号池`, "ok");
       $("#inpPasteSession").value = ""; $("#inpPasteLabel").value = "";
       $("#addModal").classList.remove("open");
-      await loadAccounts(); await loadOverview(false);
+      await loadAccounts(true); await loadOverview(false);
     } catch (err) {
       status.textContent = `保存失败：${err.message}`;
     }
@@ -1039,24 +1148,40 @@
 
   // ------------------------------------------------------------------ 签到
   async function loadCheckin() {
+    const realms = ["cn", "globe"];
     try {
-      const d = await api("/api/checkin");
-      $("#chkEnabled").checked = !!d.enabled;
-      $("#inpHours").value = (d.hours || []).join(", ");
-      $("#schedulerHint").textContent = d.scheduler_running ? "调度线程运行中" : "调度线程未运行";
-      const checked = d.accounts.filter(a => a.checked_today).length;
+      const settled = await Promise.allSettled(realms.map(async (realm) => {
+        const d = await apiRealm(realm, "/api/checkin");
+        return {realm, ...d};
+      }));
+      const ok = settled.filter(x => x.status === "fulfilled").map(x => x.value);
+      if (!ok.length) throw new Error("两个网关都不可达");
+      const primary = ok.find(x => x.realm === LOCAL_REALM) || ok[0];
+      $("#chkEnabled").checked = !!primary.enabled;
+      $("#inpHours").value = (primary.hours || []).join(", ");
+      $("#schedulerHint").textContent = ok.map(x => `${REALM_SHORT[x.realm]}: ${x.scheduler_running ? "调度线程运行中" : "未运行"}`).join(" · ");
+      const accounts = ok.flatMap(x => (x.accounts || []).map(a => ({...a, realm: x.realm})));
+      const checked = accounts.filter(a => a.checked_today).length;
+      const allHours = [...new Set(ok.flatMap(x => x.hours || []))].sort((a,b) => a - b);
+      const allEnabled = ok.every(x => x.enabled);
+      const allRunning = ok.every(x => x.scheduler_running);
       $("#checkinSummary").innerHTML = [
-        ["自动签到", d.enabled ? "已启用" : "已关闭"],
-        ["每日整点", (d.hours || []).map(h => String(h).padStart(2,"0") + ":00").join(" / ") || "—"],
-        ["今日已签", `${checked} / ${d.accounts.length}`],
-        ["调度线程", d.scheduler_running ? "运行中" : "未运行"],
+        ["自动签到", allEnabled ? "已启用" : "部分/全部关闭"],
+        ["每日整点", allHours.map(h => String(h).padStart(2,"0") + ":00").join(" / ") || "—"],
+        ["今日已签", `${checked} / ${accounts.length}`],
+        ["调度线程", allRunning ? "运行中" : "部分/全部未运行"],
       ].map(([k,v]) => `<div><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
-      $("#checkinLastRun").textContent = d.last_run ? `最近自动执行：${d.last_run}` : "尚无自动执行记录";
+      const lastRuns = ok.filter(x => x.last_run).map(x => `${REALM_SHORT[x.realm]} ${x.last_run}`);
+      $("#checkinLastRun").textContent = lastRuns.length ? `最近自动执行：${lastRuns.join(" · ")}` : "尚无自动执行记录";
+      const lastCounts = ok.flatMap(x => x.last_summary || []);
+      if (lastCounts.length) {
+        $("#checkinLastRun").textContent += ` · ${lastCounts.filter(x => x.ok).length}/${lastCounts.length} 成功`;
+      }
       const list = $("#checkinList");
-      if (!d.accounts.length) {
+      if (!accounts.length) {
         list.innerHTML = `<div class="empty"><div class="big">✓</div>还没有账号</div>`;
       } else {
-        list.innerHTML = d.accounts.map(a => {
+        list.innerHTML = accounts.map(a => {
           const map = { checked: ["ok","已签到"], already: ["ok","今日已签到"], pending: ["warn","处理中"], failed: ["bad","失败"] };
           let chip = `<span class="chip">未签到</span>`;
           if (a.last_checkin_result) {
@@ -1064,18 +1189,14 @@
             chip = `<span class="chip ${cls}">${esc(txt)}</span>`;
           }
           return `<div class="check-row">
-            <div class="who">${esc(a.label)}</div>
+            <div class="who">${esc(a.label)} ${realmChip(a.realm)}</div>
             ${a.enabled ? "" : `<span class="chip">已停用</span>`}
             ${chip}
             ${a.checked_today && a.last_checkin ? `<span style="font-size:12px;color:var(--muted)">${esc(a.last_checkin)}</span>` : ""}
             <div class="res">${esc(a.last_checkin_detail || (a.checked_today ? "今日已签到" : "尚未签到"))}</div>
-            <button class="btn sm" data-checkin-id="${esc(a.id)}" ${a.enabled ? "" : "disabled"}>立即签到</button>
+            <button class="btn sm" data-checkin-id="${esc(a.id)}" data-realm="${esc(a.realm)}" ${a.enabled ? "" : "disabled"}>立即签到</button>
           </div>`;
         }).join("");
-      }
-      const last = d.last_summary || [];
-      if (last.length) {
-        $("#checkinLastRun").textContent += ` · ${last.filter(x => x.ok).length}/${last.length} 成功`;
       }
     } catch (err) { toast(`加载签到状态失败：${err.message}`, "bad"); }
   }
@@ -1083,9 +1204,10 @@
   document.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-checkin-id]");
     if (!btn) return;
+    const realm = btn.dataset.realm || "cn";
     btn.disabled = true; btn.innerHTML = `<span class="spin"></span>`;
     try {
-      const r = await api(`/api/accounts/${encodeURIComponent(btn.dataset.checkinId)}/checkin`, {method:"POST"});
+      const r = await apiRealm(realm, `/api/accounts/${encodeURIComponent(btn.dataset.checkinId)}/checkin`, {method:"POST"});
       const res = r.result || {};
       if (r.ok) toast(`签到成功：${res.msg || res.state || "OK"}`, "ok");
       else toast(`签到未成功：${res.msg || res.error || res.state || "未知原因"}`, "warn", 4800);
@@ -1095,22 +1217,28 @@
 
   $("#btnSaveCheckin").addEventListener("click", async () => {
     const hours = $("#inpHours").value.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean).map(Number);
-    try {
-      await api("/api/checkin/settings", {method:"POST", body: JSON.stringify({
-        checkin_enabled: $("#chkEnabled").checked,
-        checkin_hours: hours,
-      })});
-      toast("签到设置已保存", "ok");
-      await loadCheckin();
-    } catch (err) { toast(`保存失败：${err.message}`, "bad"); }
+    const payload = JSON.stringify({ checkin_enabled: $("#chkEnabled").checked, checkin_hours: hours });
+    const settled = await Promise.allSettled(["cn", "globe"].map(realm =>
+      apiRealm(realm, "/api/checkin/settings", {method:"POST", body: payload})));
+    const okN = settled.filter(x => x.status === "fulfilled").length;
+    if (okN === 2) toast("签到设置已保存到两个网关", "ok");
+    else if (okN === 1) toast("签到设置仅保存到一个网关（另一个不可达）", "warn", 4200);
+    else toast("保存失败：两个网关都不可达", "bad");
+    await loadCheckin();
   });
   $("#btnCheckinAll").addEventListener("click", async () => {
     const btn = $("#btnCheckinAll");
     btn.disabled = true; btn.innerHTML = `<span class="spin"></span>签到中…`;
     try {
-      const r = await api("/api/accounts/checkin-all", {method:"POST"});
-      const okN = (r.results || []).filter(x => x.ok).length;
-      toast(`批量签到完成：${okN} / ${(r.results||[]).length} 成功`, r.ok ? "ok" : "warn", 4200);
+      const settled = await Promise.allSettled(["cn", "globe"].map(async realm => {
+        const r = await apiRealm(realm, "/api/accounts/checkin-all", {method:"POST"});
+        return {realm, ...r};
+      }));
+      const ok = settled.filter(x => x.status === "fulfilled").map(x => x.value);
+      if (!ok.length) throw new Error("两个网关都不可达");
+      const results = ok.flatMap(r => r.results || []);
+      const okN = results.filter(x => x.ok).length;
+      toast(`批量签到完成：${okN} / ${results.length} 成功`, results.every(x => x.ok) && ok.length === 2 ? "ok" : "warn", 4200);
       await loadCheckin(); await loadAccounts();
     } catch (err) { toast(`批量签到失败：${err.message}`, "bad"); }
     finally { btn.disabled = false; btn.textContent = "立即全部签到"; }
@@ -1174,58 +1302,84 @@
   });
 
   // ------------------------------------------------------------------ 刷新
-  async function loadOverview(alsoAccounts=true) {
-    // avoid duplicate loadAccounts when called from switchPage
+  async function loadOverview(alsoAccounts=true, forceCredits=false) {
+    const realms = ["cn", "globe"];
     try {
-      const d = await api("/api/overview");
+      const settled = await Promise.allSettled(realms.map(async (realm) => {
+        const d = await apiRealm(realm, "/api/overview");
+        realmOverviews[realm] = d;
+        realmErrors[realm] = null;
+        return {realm, d};
+      }));
+      const ok = settled.filter(x => x.status === "fulfilled").map(x => x.value);
+      // 记录失败 realm 的错误（/api/overview 拿不到但 /api/accounts 可能能拿到，反之亦然）
+      settled.forEach((x, i) => {
+        if (x.status === "rejected" && !realmOverviews[realms[i]]) realmErrors[realms[i]] = x.reason?.message || String(x.reason);
+      });
+      if (!ok.length) throw new Error("两个网关都不可达");
+      const localEntry = ok.find(x => x.realm === LOCAL_REALM) || ok[0];
+      const d = localEntry.d;
       overviewCache = d;
-      $("#liveText").textContent = "网关在线";
-      $("#livePill").className = "pill";
-      $("#realmChip").textContent = `${d.realm_short || d.realm.toUpperCase()} · ${d.realm_label}`;
-      $("#sideMeta").innerHTML = `${esc(d.realm_short)} 网关<br>${esc(d.endpoint)}<br>运行 ${esc(fmtDur(d.uptime_seconds))}`;
-      const accTotal = d.accounts_total, accAvail = d.accounts_available, accBlocked = d.accounts_blocked;
+      $("#liveText").textContent = ok.length > 1 ? "双域网关在线" : "网关在线";
+      $("#livePill").className = ok.length > 1 ? "pill" : "pill warn";
+      $("#realmChip").textContent = ok.map(x => `${REALM_SHORT[x.realm] || x.d.realm_short}`).join(" + ") + " · " + (ok.length > 1 ? "双域账号池" : `${d.realm_label}账号池`);
+      $("#sideMeta").innerHTML = ok.map(x => `${esc(REALM_SHORT[x.realm])} ${esc(x.d.endpoint)} · 运行 ${esc(fmtDur(x.d.uptime_seconds))}`).join("<br>");
+      const sum = (fn) => ok.reduce((acc, x) => acc + (Number(fn(x.d)) || 0), 0);
+      const accTotal = sum(x => x.accounts_total), accAvail = sum(x => x.accounts_available),
+            accBlocked = sum(x => x.accounts_blocked), accEnabled = sum(x => x.accounts_enabled),
+            accCooling = sum(x => x.accounts_cooling);
+      const checkedToday = sum(x => x.checkin.checked_today);
+      const today = d.usage_today.date;
       const stats = [
         { l: "可用账号", n: `${accAvail}<small> / ${accTotal}</small>`,
-          sub: accBlocked ? `${accBlocked} 个达上限 · 冷却中 ${d.accounts_cooling}` : `启用 ${d.accounts_enabled} · 冷却 ${d.accounts_cooling}`,
+          sub: accBlocked ? `${accBlocked} 个达上限 · 冷却中 ${accCooling}` : `启用 ${accEnabled} · 冷却 ${accCooling}`,
           cls: accAvail > 0 ? "good" : "bad" },
-        { l: "今日请求", n: fmtNum(d.usage_today.requests), sub: `日期 ${d.usage_today.date}` },
-        { l: "今日 Tokens", n: fmtNum(d.usage_today.tokens), sub: "全部账号合计" },
-        { l: "上游熔断", n: d.breaker_enabled ? (d.breaker_count ? `${d.breaker_count}<small> 条</small>` : "开启") : "已关闭",
-          sub: d.breaker_enabled ? `${d.breaker_count} 条熔断记录` : "不再按 6004 拦请求", cls: d.breaker_enabled ? "warn" : "good" },
-        { l: "全局限速", n: Number(d.rate_limiter.rate_qps) > 0 ? `${d.rate_limiter.rate_qps}<small> QPS</small>` : "不限速",
-          sub: Number(d.rate_limiter.rate_qps) > 0 ? `burst ${d.rate_limiter.burst} · jitter ${d.rate_limiter.jitter_seconds}s` : "rate_qps = 0" },
-        { l: "今日签到", n: `${d.checkin.checked_today}<small> / ${d.checkin.total}</small>`,
-          sub: d.checkin.enabled ? `自动 ${d.checkin.hours.map(h => String(h).padStart(2,"0")+":00").join(" / ")}` : "自动签到已关闭",
-          cls: d.checkin.enabled ? "" : "warn" },
+        { l: "今日请求", n: fmtNum(sum(x => x.usage_today.requests)), sub: `日期 ${today}（${ok.map(x => REALM_SHORT[x.realm]).join("+")}）` },
+        { l: "今日 Tokens", n: fmtNum(sum(x => x.usage_today.tokens)), sub: "双域全部账号合计" },
+        { l: "上游熔断", n: ok.some(x => x.d.breaker_enabled) ? (ok.reduce((a,x) => a + (x.d.breaker_count||0), 0) ? `${ok.reduce((a,x) => a + (x.d.breaker_count||0), 0)}<small> 条</small>` : "开启") : "已关闭",
+          sub: ok.some(x => x.d.breaker_enabled) ? "按区域查看网关信息" : "不再按 6004 拦请求", cls: ok.some(x => x.d.breaker_enabled) ? "warn" : "good" },
+        { l: "全局限速", n: ok.some(x => Number(x.d.rate_limiter.rate_qps) > 0) ? `${Math.max(...ok.map(x => Number(x.d.rate_limiter.rate_qps) || 0))}<small> QPS</small>` : "不限速",
+          sub: ok.some(x => Number(x.d.rate_limiter.rate_qps) > 0) ? "已开启限速" : "rate_qps = 0" },
+        { l: "今日签到", n: `${checkedToday}<small> / ${accTotal}</small>`,
+          sub: ok.every(x => x.d.checkin.enabled) ? `自动 ${d.checkin.hours.map(h => String(h).padStart(2,"0")+":00").join(" / ")}` : "部分区域自动签到已关闭",
+          cls: ok.every(x => x.d.checkin.enabled) ? "" : "warn" },
       ];
-      $("#overviewStats").innerHTML = stats.map(s => `
-        <div class="stat ${s.cls||""}">
-          <div class="l">${esc(s.l)}</div>
-          <div class="n">${s.n}</div>
-          <div class="sub">${esc(s.sub)}</div>
+      $("#overviewStats").innerHTML = stats.map(x => `
+        <div class="stat ${x.cls||""}">
+          <div class="l">${esc(x.l)}</div>
+          <div class="n">${x.n}</div>
+          <div class="sub">${esc(x.sub)}</div>
         </div>`).join("");
       const rl = d.rate_limiter;
+      const realmRows = realms.map(r => {
+        const rv = realmOverviews[r];
+        if (!rv) return `<div><div class="k">${esc(REALM_LABEL[r])}网关（${PORT_FOR_REALM[r]}）</div><div class="v"><span class="chip bad">离线/不可达</span>${realmErrors[r] ? ` <span style="font-size:11px;color:var(--muted)">${esc(realmErrors[r])}</span>` : ""}</div></div>`;
+        return `<div><div class="k">${esc(REALM_LABEL[r])}网关（${PORT_FOR_REALM[r]}）</div><div class="v"><span class="mono">${esc(rv.endpoint)}</span> · ${esc(rv.platform)} · 运行 ${esc(fmtDur(rv.uptime_seconds))}</div></div>`;
+      }).join("");
       $("#gatewayKv").innerHTML = [
-        ["版本区域", `${d.realm_label}（${d.realm_short}）`],
-        ["上游 Endpoint", `<span class="mono">${esc(d.endpoint)}</span>`],
-        ["认证 Platform", `<span class="mono">${esc(d.platform)}</span>`],
-        ["运行时长", fmtDur(d.uptime_seconds)],
-        ["熔断器", d.breaker_enabled ? `开启（${d.breaker_count} 条记录）` : "关闭（默认）"],
-        ["全局限速", Number(rl.rate_qps) > 0 ? `${rl.rate_qps} QPS / burst ${rl.burst} / jitter ${rl.jitter_seconds}s` : "关闭（0 QPS 不限速）"],
+        ["版本区域", `${ok.map(x => `${x.d.realm_label}（${x.d.realm_short}）`).join(" + ")}${ok.length > 1 ? " · 双域聚合" : ""}`],
+        realmRows,
+        ["上游 Endpoint（当前）", `<span class="mono">${esc(d.endpoint)}</span>`],
+        ["认证 Platform（当前）", `<span class="mono">${esc(d.platform)}</span>`],
+        ["运行时长（当前）", fmtDur(d.uptime_seconds)],
+        ["熔断器（当前）", d.breaker_enabled ? `开启（${d.breaker_count} 条记录）` : "关闭（默认）"],
+        ["全局限速（当前）", Number(rl.rate_qps) > 0 ? `${rl.rate_qps} QPS / burst ${rl.burst} / jitter ${rl.jitter_seconds}s` : "关闭（0 QPS 不限速）"],
         ["日志文件", `<span class="mono">${esc(d.log_file || "—")}</span>`],
         ["签到调度", d.checkin_status.scheduler_running ? "线程运行中" : (d.checkin.enabled ? "未启动" : "已关闭")],
       ].map(([k,v]) => `<div><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join("");
-      if (alsoAccounts) await loadAccounts();
+      if (alsoAccounts) await loadAccounts(forceCredits);
       renderOverviewAccounts();
       renderSettings(d);
     } catch (err) {
       $("#liveText").textContent = "无法连接";
       $("#livePill").className = "pill off";
+      // 即使 /api/overview 失败，也尝试用 /api/accounts 刷新账号列表
+      if (alsoAccounts) await loadAccounts(forceCredits);
     }
   }
 
-  $("#btnRefreshOverview").addEventListener("click", () => loadOverview());
-  $("#btnAccountsRefresh").addEventListener("click", loadAccounts);
+  $("#btnRefreshOverview").addEventListener("click", () => loadOverview(true, true));
+  $("#btnAccountsRefresh").addEventListener("click", () => loadAccounts(true));
 
   // init
   loadOverview();

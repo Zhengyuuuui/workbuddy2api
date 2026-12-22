@@ -113,6 +113,31 @@ def test_for_client_imports_legacy_session_as_default(tmp_path):
     assert len(pool2.public_accounts()) == 1
 
 
+def test_legacy_session_same_uid_not_imported_as_duplicate(tmp_path):
+    """号池中已有同 uid 账号时，启动时旧的 --session-file 不能再导入成重复账号。"""
+    pool, _ = _make_pool(tmp_path, realm="cn")
+    assert len(pool.accounts) == 1  # uid-1 default
+    # 重新登录后保存为独立账号（不同 uid：uid-2）
+    session_file = tmp_path / "relogin.json"
+    _write_session(session_file, uid="uid-2", nickname="Relogin")
+    pool.add_from_session(json.loads(session_file.read_text()), label="relogin")
+    assert len(pool.accounts) == 2
+
+    # 用旧的 --session-file 启动一个 uid-2 的 client：不应再新增账号
+    legacy_file = tmp_path / "legacy.json"
+    _write_session(legacy_file, uid="uid-1", nickname="Legacy")
+    legacy_client = CodeBuddyClient("https://copilot.tencent.com", platform="VSCode", session_file=legacy_file)
+    pool.for_client(legacy_client, accounts_file=tmp_path / "accounts.json")
+    assert len(pool.accounts) == 2
+
+    # 但 uid-2 的旧 session 重复出现时不会再被导入
+    legacy2 = tmp_path / "legacy2.json"
+    _write_session(legacy2, uid="uid-2", nickname="OldRelogin")
+    legacy_client2 = CodeBuddyClient("https://copilot.tencent.com", platform="VSCode", session_file=legacy2)
+    pool.for_client(legacy_client2, accounts_file=tmp_path / "accounts.json")
+    assert len(pool.accounts) == 2
+
+
 def test_add_from_session_and_dedupe_by_uid(tmp_path):
     pool, _ = _make_pool(tmp_path)
     second_session_file = tmp_path / "second.json"
@@ -584,3 +609,87 @@ def test_console_checkin_settings_and_logs_api(tmp_path, monkeypatch):
         assert logs[0]["event"] == "upstream_request"
         assert logs[1]["level"] == "ERROR"
         assert "status=429" in logs[1]["summary"]
+
+# ---------------------------------------------------------------------------
+# 余额（credits）
+# ---------------------------------------------------------------------------
+
+def test_parse_credits_payload_cn_and_globe():
+    cn_payload = {"code": 0, "data": {"Response": {"Data": {"Accounts": [
+        {"PackageName": "A", "CapacityRemainPrecise": "1500", "CapacitySizePrecise": "2000"},
+        {"PackageName": "B", "CapacityRemainPrecise": "100", "CapacitySizePrecise": "100"},
+    ]}}}}
+    r = ap.parse_credits_payload(cn_payload)
+    assert r["total_remain"] == 1600
+    assert r["total_size"] == 2100
+    assert r["used"] == 500
+    assert abs(r["usage_ratio"] - 500 / 2100) < 1e-4
+    assert len(r["accounts"]) == 2
+
+    globe_payload = {"Accounts": [
+        {"PackageName": "Free", "CapacityRemainPrecise": "100", "CapacitySizePrecise": "100"},
+    ]}
+    g = ap.parse_credits_payload(globe_payload)
+    assert g["total_remain"] == 100 and g["used"] == 0
+
+
+def test_fetch_credits_for_client_cn_url_and_headers(tmp_path, monkeypatch):
+    pool, client = _make_pool(tmp_path, realm="cn")
+    monkeypatch.setattr(ap.httpx, "Client", _FakeHttpxClient)
+    _FakeHttpxClient.calls = []
+    _FakeHttpxClient.response = _FakeResp(200, {"data": {"Response": {"Data": {"Accounts": [
+        {"PackageName": "P", "CapacityRemainPrecise": "2500", "CapacitySizePrecise": "2500"},
+    ]}}}})
+    res = ap.fetch_credits_for_client(client, "cn")
+    assert res["available"] is True
+    assert res["total_remain"] == 2500
+    call = _FakeHttpxClient.calls[0]
+    assert call["url"] == "https://www.codebuddy.cn/v2/billing/meter/get-user-resource"
+    assert call["headers"]["X-Client-Platform"] == "web"
+    assert call["headers"]["User-Agent"].startswith("CodeBuddy/")
+
+
+def test_fetch_all_credits_caches_and_updates_public_account(tmp_path, monkeypatch):
+    pool, _ = _make_pool(tmp_path)
+    calls = []
+
+    def fake_fetch(client, realm=None, timeout=15.0):
+        calls.append(realm)
+        return {"available": True, "status": "ok", "total_remain": 125, "total_size": 200,
+                "used": 75, "usage_ratio": 0.375, "accounts": [], "fetched_at": int(time.time())}
+
+    monkeypatch.setattr(ap, "fetch_credits_for_client", fake_fetch)
+    first = pool.fetch_all_credits()
+    assert first["cached"] is False and first["credits"]["default"]["total_remain"] == 125
+    assert calls == ["globe"]
+    # 缓存生效
+    second = pool.fetch_all_credits()
+    assert second["cached"] is True and len(calls) == 1
+    # 强制刷新
+    third = pool.fetch_all_credits(refresh=True)
+    assert third["cached"] is False and len(calls) == 2
+    acc = pool.public_accounts()[0]
+    assert acc["credits"]["total_remain"] == 125
+
+
+def test_api_credits_and_local_cors(tmp_path, monkeypatch):
+    _console_state(tmp_path)
+
+    def fake_fetch(client, realm=None, timeout=15.0):
+        return {"available": True, "status": "ok", "total_remain": 125, "total_size": 200,
+                "used": 75, "usage_ratio": 0.375, "accounts": [], "fetched_at": int(time.time())}
+
+    monkeypatch.setattr(ap, "fetch_credits_for_client", fake_fetch)
+    with TestClient(proxy.app) as tc:
+        r = tc.get("/api/credits", headers={"Origin": "http://127.0.0.1:8787"})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["realm"] == "globe"
+        assert data["credits"]["default"]["total_remain"] == 125
+        # 只放行本机回环来源的 CORS
+        assert r.headers.get("access-control-allow-origin") == "http://127.0.0.1:8787"
+        r2 = tc.get("/api/credits", headers={"Origin": "https://evil.example"})
+        assert r2.headers.get("access-control-allow-origin") is None
+        # /api/accounts 也带上 credits
+        acc = tc.get("/api/accounts").json()["accounts"][0]
+        assert acc["credits"]["total_remain"] == 125
