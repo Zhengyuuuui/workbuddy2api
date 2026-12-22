@@ -632,6 +632,19 @@ def test_parse_credits_payload_cn_and_globe():
     g = ap.parse_credits_payload(globe_payload)
     assert g["total_remain"] == 100 and g["used"] == 0
 
+    # 国内版当前周期余额：CapacityRemainPrecise=500 但 CycleCapacityRemainPrecise=474.09
+    cycle_payload = {"data": {"Response": {"Data": {"Accounts": [
+        {"PackageName": "体验版", "CapacityRemainPrecise": 500, "CapacitySizePrecise": 500,
+         "CapacityRemain": 500, "CapacitySize": 500,
+         "CycleCapacityRemainPrecise": "474.09", "CycleCapacitySizePrecise": "500"},
+    ]}}}}
+    c = ap.parse_credits_payload(cycle_payload)
+    assert c["total_remain"] == 474.09
+    assert c["total_size"] == 500
+    assert abs(c["used"] - 25.91) < 1e-6
+    pc = proxy._parse_credits_payload(cycle_payload)
+    assert pc["total_remain"] == 474.09 and pc["total_size"] == 500
+
 
 def test_fetch_credits_for_client_cn_url_and_headers(tmp_path, monkeypatch):
     pool, client = _make_pool(tmp_path, realm="cn")

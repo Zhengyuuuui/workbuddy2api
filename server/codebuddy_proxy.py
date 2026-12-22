@@ -1487,14 +1487,21 @@ def _parse_credits_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
         except (TypeError, ValueError):
             return 0.0
 
+    def _pick(a: dict[str, Any], cycle_key: str, base_key: str) -> float:
+        # 国内版套餐：CapacityRemainPrecise 是套餐总额剩余，CycleCapacityRemainPrecise
+        # 才是当前周期真正可用余额（实测体验版 CapacityRemain=500，但本周期只剩 474.09）。
+        if a.get(cycle_key) is not None:
+            return _f(a.get(cycle_key))
+        return _f(a.get(base_key))
+
     items = []
     total_remain = 0.0
     total_size = 0.0
     for a in accounts_raw:
         if not isinstance(a, dict):
             continue
-        remain = _f(a.get("CapacityRemainPrecise"))
-        size = _f(a.get("CapacitySizePrecise"))
+        remain = _pick(a, "CycleCapacityRemainPrecise", "CapacityRemainPrecise")
+        size = _pick(a, "CycleCapacitySizePrecise", "CapacitySizePrecise")
         total_remain += remain
         total_size += size
         cycle = a.get("CycleEndTime")
@@ -1502,6 +1509,8 @@ def _parse_credits_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
             "PackageName": a.get("PackageName"),
             "CapacityRemainPrecise": remain,
             "CapacitySizePrecise": size,
+            "CycleCapacityRemainPrecise": remain,
+            "CycleCapacitySizePrecise": size,
             "CycleEndTime": str(cycle) if cycle is not None else None,
         })
     usage_ratio = ((total_size - total_remain) / total_size) if total_size > 0 else 0.0
