@@ -1,0 +1,1044 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkBuddy Bridge · 控制台</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#ffffff; --panel-2:#fbfcfe; --text:#111827; --muted:#6b7280;
+    --line:#e5e7eb; --line-2:#eef0f4; --brand:#2563eb; --brand-2:#1d4ed8; --brand-soft:#eff6ff;
+    --ok:#059669; --ok-soft:#ecfdf5; --warn:#d97706; --warn-soft:#fffbeb; --bad:#dc2626;
+    --bad-soft:#fef2f2; --purple:#7c3aed; --purple-soft:#f5f3ff; --radius:14px;
+    --shadow:0 1px 2px rgba(15,23,42,.04), 0 8px 24px -16px rgba(15,23,42,.18);
+    --mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased}
+  a{color:var(--brand);text-decoration:none}
+  a:hover{text-decoration:underline}
+  button{font:inherit}
+  code,pre{font-family:var(--mono)}
+
+  /* Top bar */
+  .topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:14px;padding:14px 26px;background:rgba(255,255,255,.86);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  .brand{display:flex;align-items:center;gap:11px;min-width:0}
+  .brand .logo{width:36px;height:36px;border-radius:11px;background:linear-gradient(135deg,#2563eb,#1e40af);display:grid;place-items:center;color:#fff;font-weight:800;font-size:15px;letter-spacing:-.02em;box-shadow:0 6px 16px -8px rgba(37,99,235,.7);flex:0 0 auto}
+  .brand .t{font-weight:750;font-size:15.5px;letter-spacing:-.01em;line-height:1.2}
+  .brand .s{color:var(--muted);font-size:12px;line-height:1.2;margin-top:2px}
+  .topbar .spacer{flex:1}
+  .realm-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--brand-soft);color:var(--brand-2);font-size:12px;font-weight:650;border:1px solid #dbeafe;white-space:nowrap}
+  .pill{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:999px;background:var(--ok-soft);color:var(--ok);font-size:12px;font-weight:650;border:1px solid #d1fae5;white-space:nowrap}
+  .pill .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+  .pill.off{background:var(--bad-soft);color:var(--bad);border-color:#fecaca}
+  .pill.warn{background:var(--warn-soft);color:var(--warn);border-color:#fde68a}
+  .pill.muted{background:#f3f4f6;color:var(--muted);border-color:var(--line)}
+
+  /* Layout */
+  .shell{display:grid;grid-template-columns:210px minmax(0,1fr);gap:22px;max-width:1280px;margin:0 auto;padding:22px 26px 60px}
+  .side{position:sticky;top:84px;align-self:start;display:flex;flex-direction:column;gap:4px}
+  .side .label{padding:4px 10px 6px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;font-weight:700}
+  .nav{display:flex;align-items:center;gap:9px;padding:9px 11px;border-radius:10px;border:0;background:transparent;color:#374151;cursor:pointer;text-align:left;width:100%;font-size:13.5px;font-weight:550;transition:background .12s,color .12s}
+  .nav:hover{background:#eef2f7}
+  .nav.active{background:#fff;color:var(--brand-2);box-shadow:var(--shadow);font-weight:700}
+  .nav .ico{width:18px;text-align:center;font-size:14px;opacity:.9}
+  .side .sep{height:1px;background:var(--line);margin:10px 4px}
+  .side .meta{padding:2px 10px;color:var(--muted);font-size:11.5px;line-height:1.6}
+  .main{min-width:0}
+  .page{display:none;animation:fade .16s ease}
+  .page.active{display:block}
+  @keyframes fade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+
+  .page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;margin-bottom:16px;flex-wrap:wrap}
+  .page-head h1{margin:0;font-size:20px;letter-spacing:-.02em;font-weight:760}
+  .page-head p{margin:4px 0 0;color:var(--muted);font-size:13px}
+  .actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 13px;border-radius:9px;border:1px solid var(--line);background:#fff;color:#1f2937;cursor:pointer;font-size:13px;font-weight:600;transition:background .12s,border-color .12s,transform .05s;white-space:nowrap}
+  .btn:hover{background:#f9fafb;border-color:#d1d5db}
+  .btn:active{transform:translateY(1px)}
+  .btn:disabled{opacity:.5;cursor:not-allowed}
+  .btn.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+  .btn.primary:hover{background:var(--brand-2);border-color:var(--brand-2)}
+  .btn.danger{color:var(--bad);border-color:#fecaca;background:#fff}
+  .btn.danger:hover{background:var(--bad-soft)}
+  .btn.sm{padding:5px 9px;font-size:12px;border-radius:8px}
+  .btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+  .btn.ghost:hover{background:#f3f4f6;color:#111827}
+
+  /* Cards & stats */
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;box-shadow:var(--shadow);min-width:0}
+  .stat .l{font-size:12px;color:var(--muted);font-weight:600;display:flex;align-items:center;gap:6px}
+  .stat .n{font-size:24px;font-weight:780;letter-spacing:-.03em;line-height:1.25;margin-top:5px;font-variant-numeric:tabular-nums}
+  .stat .n small{font-size:13px;font-weight:600;color:var(--muted);letter-spacing:0}
+  .stat .sub{font-size:12px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stat.good .n{color:var(--ok)} .stat.warn .n{color:var(--warn)} .stat.bad .n{color:var(--bad)}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);margin-bottom:16px;overflow:hidden}
+  .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 16px;border-bottom:1px solid var(--line-2);flex-wrap:wrap}
+  .card-head h2{margin:0;font-size:14.5px;font-weight:720;letter-spacing:-.01em}
+  .card-head .hint{color:var(--muted);font-size:12px}
+  .card-body{padding:16px}
+  .card-body.tight{padding:0}
+
+  .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px 22px}
+  .kv .k{font-size:11.5px;color:var(--muted);font-weight:650;margin-bottom:2px}
+  .kv .v{font-size:13px;word-break:break-all}
+  .mono{font-family:var(--mono);font-size:12px}
+
+  .chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:650;background:#f3f4f6;color:#4b5563;border:1px solid transparent;white-space:nowrap}
+  .chip.ok{background:var(--ok-soft);color:var(--ok);border-color:#d1fae5}
+  .chip.warn{background:var(--warn-soft);color:var(--warn);border-color:#fde68a}
+  .chip.bad{background:var(--bad-soft);color:var(--bad);border-color:#fecaca}
+  .chip.blue{background:var(--brand-soft);color:var(--brand-2);border-color:#dbeafe}
+  .chip.purple{background:var(--purple-soft);color:var(--purple);border-color:#ede9fe}
+
+  .progress{height:6px;border-radius:999px;background:#eef0f4;overflow:hidden;min-width:80px}
+  .progress > i{display:block;height:100%;border-radius:999px;background:var(--brand);transition:width .25s}
+  .progress.warn > i{background:var(--warn)} .progress.bad > i{background:var(--bad)} .progress.ok > i{background:var(--ok)}
+
+  /* Table */
+  .tbl-wrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{text-align:left;color:var(--muted);font-weight:650;font-size:11.5px;letter-spacing:.02em;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel-2);white-space:nowrap}
+  td{padding:11px 14px;border-bottom:1px solid var(--line-2);vertical-align:middle}
+  tr:last-child td{border-bottom:0}
+  tr.row-hover:hover{background:#fafbfc}
+
+  .empty{padding:28px 16px;text-align:center;color:var(--muted);font-size:13px}
+  .empty .big{font-size:28px;margin-bottom:6px;opacity:.65}
+
+  /* Account cards */
+  .acc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+  .acc{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:15px 16px;display:flex;flex-direction:column;gap:11px;min-width:0}
+  .acc.disabled{opacity:.68}
+  .acc-top{display:flex;align-items:flex-start;gap:10px}
+  .avatar{width:36px;height:36px;border-radius:10px;background:var(--brand-soft);color:var(--brand-2);display:grid;place-items:center;font-weight:750;font-size:14px;flex:0 0 auto;border:1px solid #dbeafe}
+  .acc-name{font-weight:720;font-size:14px;letter-spacing:-.01em;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  .acc-sub{color:var(--muted);font-size:12px;margin-top:1px;word-break:break-all}
+  .acc-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-left:auto}
+  .acc-meta{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;font-size:12px;border-top:1px solid var(--line-2);padding-top:10px}
+  .acc-meta .k{color:var(--muted);font-size:11px;font-weight:600}
+  .acc-meta .v{font-size:12px;margin-top:1px;word-break:break-word}
+  .limit-line{display:flex;align-items:center;gap:8px;font-size:12px;margin-top:4px}
+  .limit-line .t{color:var(--muted);min-width:80px}
+  .limit-line .n{font-variant-numeric:tabular-nums;flex:1}
+  .acc-err{background:var(--bad-soft);border:1px solid #fecaca;color:#991b1b;border-radius:9px;padding:7px 9px;font-size:12px;word-break:break-word}
+
+  /* Toast */
+  .toast-wrap{position:fixed;right:20px;bottom:20px;z-index:80;display:flex;flex-direction:column;gap:8px;max-width:360px}
+  .toast{background:#111827;color:#fff;padding:10px 13px;border-radius:10px;font-size:13px;box-shadow:0 12px 30px -10px rgba(0,0,0,.45);animation:fade .18s ease;display:flex;gap:8px;align-items:flex-start;line-height:1.45}
+  .toast.ok{background:#065f46} .toast.bad{background:#991b1b} .toast.warn{background:#92400e}
+
+  /* Modal */
+  .modal-mask{position:fixed;inset:0;z-index:60;background:rgba(15,23,42,.42);backdrop-filter:blur(2px);display:none;align-items:flex-start;justify-content:center;padding:56px 16px 30px;overflow-y:auto}
+  .modal-mask.open{display:flex}
+  .modal{background:#fff;border-radius:16px;border:1px solid var(--line);box-shadow:0 24px 70px -22px rgba(15,23,42,.45);width:min(620px,100%);animation:fade .16s ease}
+  .modal.wide{width:min(760px,100%)}
+  .modal-head{display:flex;align-items:center;justify-content:space-between;padding:15px 18px;border-bottom:1px solid var(--line-2)}
+  .modal-head h3{margin:0;font-size:15.5px;font-weight:730}
+  .modal-body{padding:17px 18px}
+  .modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:13px 18px;border-top:1px solid var(--line-2);background:var(--panel-2);border-radius:0 0 16px 16px}
+  .x{border:0;background:transparent;font-size:18px;cursor:pointer;color:var(--muted);padding:2px 6px;border-radius:7px}
+  .x:hover{background:#f3f4f6;color:#111}
+
+  label.f{display:block;font-size:12.5px;font-weight:650;margin:0 0 5px}
+  .field{margin-bottom:13px}
+  .field .hint{font-size:11.5px;color:var(--muted);margin-top:4px}
+  input[type=text],input[type=number],select,textarea{width:100%;padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--text);font:inherit;font-size:13px;outline:none;transition:border-color .12s,box-shadow .12s}
+  textarea{font-family:var(--mono);font-size:12px;line-height:1.5;resize:vertical}
+  input:focus,select:focus,textarea:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .seg{display:inline-flex;background:#f3f4f6;border-radius:10px;padding:3px;gap:2px}
+  .seg button{border:0;background:transparent;padding:6px 12px;border-radius:8px;font-size:12.5px;font-weight:650;color:var(--muted);cursor:pointer}
+  .seg button.active{background:#fff;color:#111827;box-shadow:0 1px 3px rgba(15,23,42,.12)}
+  .split{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .banner{border-radius:10px;padding:10px 12px;font-size:12.5px;line-height:1.55;margin-bottom:13px;border:1px solid}
+  .banner.info{background:var(--brand-soft);border-color:#dbeafe;color:#1e40af}
+  .banner.warn{background:var(--warn-soft);border-color:#fde68a;color:#92400e}
+  .banner.ok{background:var(--ok-soft);border-color:#d1fae5;color:#065f46}
+  .banner code{background:rgba(255,255,255,.65);padding:1px 5px;border-radius:5px}
+  .spin{display:inline-block;width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:sp 1s linear infinite;vertical-align:-2px}
+  @keyframes sp{to{transform:rotate(360deg)}}
+
+  .check-list{display:flex;flex-direction:column;gap:8px}
+  .check-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:11px;background:#fff;flex-wrap:wrap}
+  .check-row .who{font-weight:650;min-width:120px}
+  .check-row .res{font-size:12px;color:var(--muted);flex:1;min-width:180px;word-break:break-word}
+
+  @media (max-width: 860px){
+    .shell{grid-template-columns:1fr;padding:16px 14px 50px}
+    .side{position:static;flex-direction:row;overflow-x:auto;gap:6px;padding-bottom:4px}
+    .side .label,.side .sep,.side .meta{display:none}
+    .nav{width:auto;white-space:nowrap;padding:8px 11px}
+    .topbar{padding:12px 14px}
+    .brand .s{display:none}
+    .acc-grid{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">WB</div>
+    <div>
+      <div class="t">WorkBuddy Bridge</div>
+      <div class="s">多账号 · 每日签到 · Bridge 限额 · 控制台</div>
+    </div>
+  </div>
+  <div class="spacer"></div>
+  <span class="realm-chip" id="realmChip">加载中…</span>
+  <span class="pill" id="livePill"><span class="dot"></span><span id="liveText">连接中</span></span>
+</header>
+
+<div class="shell">
+  <aside class="side">
+    <div class="label">管理</div>
+    <button class="nav active" data-page="overview"><span class="ico">◈</span>概览</button>
+    <button class="nav" data-page="accounts"><span class="ico">◉</span>账号</button>
+    <button class="nav" data-page="checkin"><span class="ico">✓</span>签到</button>
+    <button class="nav" data-page="logs"><span class="ico">≡</span>日志</button>
+    <button class="nav" data-page="settings"><span class="ico">⚙</span>设置</button>
+    <div class="sep"></div>
+    <div class="meta" id="sideMeta">—</div>
+  </aside>
+
+  <main class="main">
+
+    <!-- ================= 概览 ================= -->
+    <section class="page active" id="page-overview">
+      <div class="page-head">
+        <div>
+          <h1>概览</h1>
+          <p>网关运行状态、账号池与今日额度使用情况。</p>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btnRefreshOverview">刷新</button>
+        </div>
+      </div>
+
+      <div class="stats" id="overviewStats"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>网关信息</h2>
+          <span class="hint">点击左侧「账号」管理多账号</span>
+        </div>
+        <div class="card-body">
+          <div class="kv" id="gatewayKv"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>账号池</h2>
+          <div class="actions">
+            <button class="btn sm primary" id="btnQuickAdd">＋ 添加账号</button>
+          </div>
+        </div>
+        <div class="card-body tight" id="overviewAccounts"></div>
+      </div>
+    </section>
+
+    <!-- ================= 账号 ================= -->
+    <section class="page" id="page-accounts">
+      <div class="page-head">
+        <div>
+          <h1>账号</h1>
+          <p>添加多个账号自动轮换；每个账号可单独设置每日 Token / 请求上限（Bridge Limit）。</p>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btnAccountsRefresh">刷新</button>
+          <button class="btn primary" id="btnAddAccount">＋ 添加账号</button>
+        </div>
+      </div>
+      <div id="accountsGrid" class="acc-grid"></div>
+    </section>
+
+    <!-- ================= 签到 ================= -->
+    <section class="page" id="page-checkin">
+      <div class="page-head">
+        <div>
+          <h1>每日签到</h1>
+          <p>后台调度线程会在设置的整点自动为未签到账号签到；也可手动触发。</p>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btnCheckinRefresh">刷新</button>
+          <button class="btn primary" id="btnCheckinAll">立即全部签到</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>自动签到设置</h2>
+          <span class="hint" id="schedulerHint">—</span>
+        </div>
+        <div class="card-body">
+          <div class="split" style="margin-bottom:14px">
+            <label class="split" style="gap:7px;cursor:pointer;font-weight:650;font-size:13px">
+              <input type="checkbox" id="chkEnabled" style="width:16px;height:16px"> 启用自动签到
+            </label>
+            <div class="split" style="gap:8px">
+              <label for="inpHours" style="font-size:12.5px;color:var(--muted)">每日整点（逗号分隔）</label>
+              <input type="text" id="inpHours" style="width:170px" placeholder="9, 21">
+            </div>
+            <button class="btn primary sm" id="btnSaveCheckin">保存设置</button>
+          </div>
+          <div class="banner info">
+            签到接口：<code>POST /v2/billing/meter/daily-checkin</code>（国内版走 <code>www.codebuddy.cn</code>，海外版走 <code>www.workbuddy.ai</code>）。
+            国内版若返回 <code>HTTP 401</code>，通常是该账号登录 token 来自插件/IDE 通道、计费接口不接受；海外版已验证可用。
+          </div>
+          <div class="kv" id="checkinSummary"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>各账号签到状态</h2>
+          <span class="hint" id="checkinLastRun"></span>
+        </div>
+        <div class="card-body">
+          <div class="check-list" id="checkinList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 日志 ================= -->
+    <section class="page" id="page-logs">
+      <div class="page-head">
+        <div>
+          <h1>日志</h1>
+          <p>网关最近事件（上游请求、错误、熔断、账号切换等）。</p>
+        </div>
+        <div class="actions">
+          <select id="selLogLines" style="width:auto">
+            <option value="50">最近 50 条</option>
+            <option value="100" selected>最近 100 条</option>
+            <option value="200">最近 200 条</option>
+          </select>
+          <button class="btn" id="btnLogsRefresh">刷新</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-body tight">
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th style="width:150px">时间</th><th style="width:64px">级别</th><th style="width:190px">事件</th><th>摘要</th></tr></thead>
+              <tbody id="logsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 设置 ================= -->
+    <section class="page" id="page-settings">
+      <div class="page-head">
+        <div>
+          <h1>设置</h1>
+          <p>网关运行时信息与保护开关状态（只读）。</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>保护开关</h2>
+          <span class="hint">当前默认：熔断关闭、全局限速关闭</span>
+        </div>
+        <div class="card-body">
+          <div class="kv" id="settingsKv"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>熔断记录</h2>
+          <div class="actions">
+            <button class="btn sm" id="btnClearBreaker">清除全部熔断记录</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="banner info" id="breakerBanner">—</div>
+          <div class="kv" id="breakerKv"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>多账号数据文件</h2></div>
+        <div class="card-body">
+          <div class="banner info">
+            账号元数据与凭证保存在本机（权限 0600）：<code>~/.workbuddy2api/&lt;realm&gt;/accounts.json</code>
+            与 <code>sessions/&lt;id&gt;.json</code>。旧的单账号 session 会自动导入为 <code>default</code> 账号，不会丢失。
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ============ 添加账号 Modal ============ -->
+<div class="modal-mask" id="addModal">
+  <div class="modal wide">
+    <div class="modal-head">
+      <h3>添加账号</h3>
+      <button class="x" data-close="addModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="seg" style="margin-bottom:14px" id="addSeg">
+        <button class="active" data-mode="login">浏览器授权登录</button>
+        <button data-mode="paste">粘贴 session JSON</button>
+      </div>
+
+      <div id="addLoginPane">
+        <div class="banner info">
+          点击「开始登录」后会调用官方 OAuth 并打开浏览器；浏览器完成授权后这里会自动保存新账号并刷新列表。
+        </div>
+        <div class="field">
+          <label class="f">登录 platform 参数</label>
+          <select id="inpLoginPlatform"></select>
+          <div class="hint">国内版默认 <code>VSCode</code>（与现有网关一致）；海外版使用 <code>workbuddy-ai</code>。</div>
+        </div>
+        <div class="split" style="margin-bottom:12px">
+          <button class="btn primary" id="btnStartLogin">开始登录</button>
+          <span id="loginStatus" style="font-size:12.5px;color:var(--muted)"></span>
+        </div>
+        <div id="loginLinkBox" style="display:none;margin-bottom:8px">
+          <div class="field" style="margin:0">
+            <label class="f">如果浏览器没有自动打开，请手动打开此链接</label>
+            <div class="split">
+              <input type="text" id="inpAuthUrl" readonly>
+              <button class="btn sm" id="btnCopyAuthUrl">复制</button>
+            </div>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label class="f">备注名称（可选）</label>
+          <input type="text" id="inpLoginLabel" placeholder="例如：小号 A">
+          <div class="hint">留空则使用登录后的昵称。</div>
+        </div>
+      </div>
+
+      <div id="addPastePane" style="display:none">
+        <div class="banner info">
+          粘贴官方客户端导出的 session JSON（含 <code>auth.accessToken</code> 与可选的 <code>account</code>），或仅 <code>auth</code> 对象。凭证只保存在本机。
+        </div>
+        <div class="field">
+          <label class="f">备注名称（可选）</label>
+          <input type="text" id="inpPasteLabel" placeholder="例如：备用账号">
+        </div>
+        <div class="field">
+          <label class="f">Session JSON</label>
+          <textarea id="inpPasteSession" rows="12" placeholder='{"auth":{"accessToken":"...","refreshToken":"...","domain":"www.workbuddy.ai"},"account":{"uid":"...","nickname":"..."}}'></textarea>
+        </div>
+        <div class="split">
+          <button class="btn primary" id="btnPasteSave">保存账号</button>
+          <span id="pasteStatus" style="font-size:12.5px;color:var(--muted)"></span>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close="addModal">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 编辑账号 Modal ============ -->
+<div class="modal-mask" id="editModal">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>编辑账号 / Bridge 限额</h3>
+      <button class="x" data-close="editModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="editId">
+      <div class="field">
+        <label class="f">显示名称</label>
+        <input type="text" id="editLabel" placeholder="账号备注名">
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label class="f">每日 Token 上限</label>
+          <input type="number" id="editTokenLimit" min="0" step="1000" placeholder="0 = 不限">
+          <div class="hint">0 表示不限；达到上限后该账号当天不再被调度。</div>
+        </div>
+        <div class="field">
+          <label class="f">每日请求上限</label>
+          <input type="number" id="editReqLimit" min="0" step="1" placeholder="0 = 不限">
+          <div class="hint">0 表示不限；每次成功选中账号计 1 次请求。</div>
+        </div>
+      </div>
+      <div class="banner info" style="margin-bottom:0">
+        所有账号都达到自定义上限后，网关才返回 <code>429 account_limit</code>；停用/删除账号也在这里操作。
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close="editModal">取消</button>
+      <button class="btn primary" id="btnSaveEdit">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (sel, root=document) => root.querySelector(sel);
+  const $$ = (sel, root=document) => Array.from(root.querySelectorAll(sel));
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const fmtNum = (n) => {
+    n = Number(n || 0);
+    if (n >= 1e9) return (n/1e9).toFixed(1) + "B";
+    if (n >= 1e6) return (n/1e6).toFixed(1) + "M";
+    if (n >= 1e3) return (n/1e3).toFixed(1) + "k";
+    return String(n);
+  };
+  const fmtDur = (sec) => {
+    sec = Math.max(0, Math.round(Number(sec)||0));
+    const d = Math.floor(sec/86400), h = Math.floor(sec%86400/3600), m = Math.floor(sec%3600/60), s = sec%60;
+    if (d) return `${d}天${h}小时`;
+    if (h) return `${h}小时${m}分`;
+    if (m) return `${m}分${s}秒`;
+    return `${s}秒`;
+  };
+  const shortTime = (s) => {
+    if (!s) return "—";
+    s = String(s);
+    return s.length >= 16 ? s.slice(5, 16) : s;
+  };
+
+  let currentPage = "overview";
+  let overviewCache = null;
+  let accountsCache = [];
+  let loginPollTimer = null;
+  let currentLoginState = null;
+
+  function toast(msg, kind="ok", ms=3200) {
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    $("#toastWrap").appendChild(el);
+    setTimeout(() => { el.style.opacity = "0"; el.style.transform = "translateY(4px)"; el.style.transition = "all .25s"; }, ms);
+    setTimeout(() => el.remove(), ms + 300);
+  }
+
+  async function api(path, opts={}) {
+    const res = await fetch(path, Object.assign({
+      headers: opts.body ? {"Content-Type":"application/json"} : {},
+    }, opts));
+    let data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (!res.ok) {
+      const msg = (data && data.detail && (data.detail.error?.message || data.detail.message || data.detail)) || `HTTP ${res.status}`;
+      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    }
+    return data;
+  }
+
+  function switchPage(page) {
+    currentPage = page;
+    $$(".nav").forEach(n => n.classList.toggle("active", n.dataset.page === page));
+    $$(".page").forEach(p => p.classList.toggle("active", p.id === `page-${page}`));
+    if (page === "overview") { loadOverview(); loadAccounts(); }
+    if (page === "accounts") loadAccounts();
+    if (page === "checkin") loadCheckin();
+    if (page === "logs") loadLogs();
+    if (page === "settings") loadOverview();
+  }
+  $$(".nav").forEach(n => n.addEventListener("click", () => switchPage(n.dataset.page)));
+
+  // ------------------------------------------------------------------ 概览
+  function renderOverviewAccounts() {
+    const box = $("#overviewAccounts");
+    if (!accountsCache.length) {
+      box.innerHTML = `<div class="empty"><div class="big">◉</div>还没有账号，点击右上「添加账号」开始</div>`;
+      return;
+    }
+    box.innerHTML = `<div class="tbl-wrap"><table>
+      <thead><tr><th>账号</th><th>状态</th><th>今日用量</th><th>Token 有效期</th><th>最近签到</th></tr></thead>
+      <tbody>${accountsCache.map(a => `
+        <tr class="row-hover">
+          <td><strong>${esc(a.label)}</strong><div class="mono" style="color:var(--muted);font-size:11px">${esc(a.uid || a.id)}</div></td>
+          <td>${accountStatusChips(a).slice(0,2).join(" ")}</td>
+          <td style="font-variant-numeric:tabular-nums">${fmtNum(a.usage.tokens_today)} tok · ${a.usage.requests_today} req</td>
+          <td>${tokenExpiryCell(a)}</td>
+          <td>${checkinCell(a)}</td>
+        </tr>`).join("")}</tbody></table></div>`;
+  }
+
+  // ------------------------------------------------------------------ 账号
+  function accountStatusChips(a) {
+    const chips = [];
+    if (!a.enabled) chips.push(`<span class="chip">已停用</span>`);
+    else if (a.blocked) chips.push(`<span class="chip warn">达每日上限</span>`);
+    else if (a.in_cooldown) chips.push(`<span class="chip warn">冷却 ${Math.ceil(a.cooldown_remaining_seconds)}s</span>`);
+    else if (a.client_missing === false || !a.has_access_token) chips.push(`<span class="chip bad">无凭证</span>`);
+    else if (a.token_valid) chips.push(`<span class="chip ok">可用</span>`);
+    else chips.push(`<span class="chip bad">Token 过期</span>`);
+    if (a.has_refresh_token) chips.push(`<span class="chip blue">可自动刷新</span>`);
+    return chips;
+  }
+
+  function tokenExpiryCell(a) {
+    if (!a.token_expires_at) return `<span style="color:var(--muted)">—</span>`;
+    const sec = a.token_expires_in_seconds || 0;
+    const cls = a.token_valid ? (sec < 86400 ? "warn" : "ok") : "bad";
+    const days = sec > 0 ? `${(sec/86400).toFixed(1)} 天` : "已过期";
+    return `<span class="chip ${cls}">${esc(days)}</span><div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(a.token_expires_at)}</div>`;
+  }
+
+  function checkinCell(a) {
+    if (!a.last_checkin_result) return `<span class="chip">未签到</span>`;
+    const map = { checked: ["ok","已签到"], already: ["ok","今日已签"], pending: ["warn","处理中"], failed: ["bad","失败"] };
+    const [cls, text] = map[a.last_checkin_result] || ["", a.last_checkin_result];
+    return `<span class="chip ${cls}">${esc(text)}</span>${a.last_checkin ? `<div style="font-size:11px;color:var(--muted);margin-top:2px" title="${esc(a.last_checkin_detail||"")}">${esc(shortTime(a.last_checkin))}</div>` : ""}`;
+  }
+
+  function limitLine(label, used, limit, unit) {
+    if (!limit) return `<div class="limit-line"><span class="t">${label}</span><span class="n">${fmtNum(used)} ${unit} <span style="color:var(--muted)">· 不限</span></span></div>`;
+    const pct = Math.min(100, Math.round(used / limit * 100));
+    const cls = pct >= 100 ? "bad" : (pct >= 80 ? "warn" : "ok");
+    return `<div class="limit-line">
+      <span class="t">${label}</span>
+      <span class="n">${fmtNum(used)} / ${fmtNum(limit)} ${unit}</span>
+      <div class="progress ${cls}" style="width:72px"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }
+
+  async function loadAccounts() {
+    try {
+      const d = await api("/api/accounts");
+      accountsCache = d.accounts || [];
+      renderAccounts();
+    } catch (err) {
+      toast(`加载账号失败：${err.message}`, "bad");
+    }
+  }
+
+  function renderAccounts() {
+    const grid = $("#accountsGrid");
+    if (!accountsCache.length) {
+      grid.innerHTML = `<div class="card" style="grid-column:1/-1"><div class="empty"><div class="big">◉</div>还没有账号<br><span style="font-size:12px">点击右上「添加账号」，支持浏览器授权登录或粘贴 session JSON</span></div></div>`;
+      return;
+    }
+    grid.innerHTML = accountsCache.map(a => {
+      const initial = (a.label || a.nickname || "A").trim().slice(0,1).toUpperCase();
+      const chips = accountStatusChips(a).join(" ");
+      return `<div class="acc ${a.enabled ? "" : "disabled"}" data-id="${esc(a.id)}">
+        <div class="acc-top">
+          <div class="avatar">${esc(initial)}</div>
+          <div style="min-width:0;flex:1">
+            <div class="acc-name">${esc(a.label)} ${chips}</div>
+            <div class="acc-sub">${esc(a.nickname || a.uid || a.id)} · <span class="mono">${esc(a.session_file || "")}</span></div>
+          </div>
+          <div class="acc-actions">
+            <button class="btn sm" data-act="checkin" data-id="${esc(a.id)}" title="立即签到">签到</button>
+            <button class="btn sm" data-act="edit" data-id="${esc(a.id)}">编辑</button>
+            <button class="btn sm danger" data-act="delete" data-id="${esc(a.id)}">删除</button>
+          </div>
+        </div>
+        <div class="acc-meta">
+          <div>
+            <div class="k">启用状态</div>
+            <label class="split" style="gap:6px;cursor:pointer;margin-top:2px">
+              <input type="checkbox" data-act="toggle" data-id="${esc(a.id)}" ${a.enabled ? "checked" : ""} style="width:16px;height:16px">
+              <span>${a.enabled ? "已启用" : "已停用"}</span>
+            </label>
+          </div>
+          <div>
+            <div class="k">Token 有效期</div>
+            <div class="v">${tokenExpiryCell(a)}</div>
+          </div>
+          <div>
+            <div class="k">今日用量</div>
+            <div class="v">${fmtNum(a.usage.tokens_today)} tokens · ${a.usage.requests_today} 次请求</div>
+          </div>
+          <div>
+            <div class="k">最近签到</div>
+            <div class="v">${checkinCell(a)}</div>
+          </div>
+        </div>
+        <div>
+          ${limitLine("Token 上限", a.usage.tokens_today, a.daily_token_limit, "tok")}
+          ${limitLine("请求上限", a.usage.requests_today, a.daily_request_limit, "req")}
+        </div>
+        ${a.last_error ? `<div class="acc-err">${esc(a.last_error)}</div>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-act]");
+    if (!btn) return;
+    const act = btn.dataset.act, id = btn.dataset.id;
+    if (act === "edit") return openEditModal(accountsCache.find(a => a.id === id));
+    if (act === "delete") {
+      const acc = accountsCache.find(a => a.id === id);
+      if (!acc) return;
+      if (!confirm(`确定删除账号「${acc.label}」吗？其 session 文件也会被移除，且不可恢复。`)) return;
+      try {
+        await api(`/api/accounts/${encodeURIComponent(id)}`, {method:"DELETE"});
+        toast("账号已删除", "ok");
+        await loadAccounts(); await loadOverview(false);
+      } catch (err) { toast(`删除失败：${err.message}`, "bad"); }
+      return;
+    }
+    if (act === "checkin") {
+      btn.disabled = true; btn.innerHTML = `<span class="spin"></span>`;
+      try {
+        const r = await api(`/api/accounts/${encodeURIComponent(id)}/checkin`, {method:"POST"});
+        const res = r.result || {};
+        if (r.ok) toast(`签到成功：${res.msg || res.state || "OK"}`, "ok");
+        else toast(`签到未成功：${res.msg || res.error || res.state || "未知原因"}`, "warn", 4800);
+        await loadAccounts();
+      } catch (err) { toast(`签到请求失败：${err.message}`, "bad"); }
+      finally { btn.disabled = false; btn.textContent = "签到"; }
+      return;
+    }
+  });
+
+  document.addEventListener("change", async (e) => {
+    const el = e.target.closest('input[data-act="toggle"]');
+    if (!el) return;
+    try {
+      await api(`/api/accounts/${encodeURIComponent(el.dataset.id)}`, {
+        method:"PATCH", body: JSON.stringify({enabled: el.checked})
+      });
+      toast(el.checked ? "已启用账号" : "已停用账号", "ok", 1800);
+      await loadAccounts(); await loadOverview(false);
+    } catch (err) { el.checked = !el.checked; toast(`更新失败：${err.message}`, "bad"); }
+  });
+
+  function openEditModal(acc) {
+    if (!acc) return;
+    $("#editId").value = acc.id;
+    $("#editLabel").value = acc.label || "";
+    $("#editTokenLimit").value = acc.daily_token_limit || 0;
+    $("#editReqLimit").value = acc.daily_request_limit || 0;
+    $("#editModal").classList.add("open");
+  }
+  $("#btnSaveEdit").addEventListener("click", async () => {
+    const id = $("#editId").value;
+    const payload = {
+      label: $("#editLabel").value.trim(),
+      daily_token_limit: Number($("#editTokenLimit").value || 0),
+      daily_request_limit: Number($("#editReqLimit").value || 0),
+    };
+    try {
+      await api(`/api/accounts/${encodeURIComponent(id)}`, {method:"PATCH", body: JSON.stringify(payload)});
+      $("#editModal").classList.remove("open");
+      toast("账号设置已保存", "ok");
+      await loadAccounts(); await loadOverview(false);
+    } catch (err) { toast(`保存失败：${err.message}`, "bad"); }
+  });
+
+  // ------------------------------------------------------------------ 添加账号
+  function openAddModal() {
+    $("#addModal").classList.add("open");
+    resetLoginUI();
+    const realm = overviewCache?.realm || "cn";
+    const sel = $("#inpLoginPlatform");
+    sel.innerHTML = realm === "globe"
+      ? `<option value="workbuddy-ai">workbuddy-ai</option><option value="CLI">CLI</option>`
+      : `<option value="VSCode">VSCode</option><option value="CLI">CLI</option>`;
+  }
+  $("#btnAddAccount").addEventListener("click", openAddModal);
+  $("#btnQuickAdd").addEventListener("click", openAddModal);
+  $$("#addSeg button").forEach(b => b.addEventListener("click", () => {
+    $$("#addSeg button").forEach(x => x.classList.toggle("active", x === b));
+    $("#addLoginPane").style.display = b.dataset.mode === "login" ? "" : "none";
+    $("#addPastePane").style.display = b.dataset.mode === "paste" ? "" : "none";
+  }));
+
+  function resetLoginUI() {
+    if (loginPollTimer) { clearInterval(loginPollTimer); loginPollTimer = null; }
+    currentLoginState = null;
+    $("#btnStartLogin").disabled = false;
+    $("#btnStartLogin").textContent = "开始登录";
+    $("#loginStatus").textContent = "";
+    $("#loginLinkBox").style.display = "none";
+    $("#inpAuthUrl").value = "";
+  }
+
+  $("#btnStartLogin").addEventListener("click", async () => {
+    const btn = $("#btnStartLogin");
+    btn.disabled = true; btn.innerHTML = `<span class="spin"></span>获取登录链接`;
+    $("#loginStatus").textContent = "";
+    try {
+      const platform = $("#inpLoginPlatform").value;
+      const r = await api("/api/accounts/login", {method:"POST", body: JSON.stringify({platform})});
+      currentLoginState = r.state;
+      $("#inpAuthUrl").value = r.auth_url;
+      $("#loginLinkBox").style.display = "";
+      $("#loginStatus").textContent = "等待浏览器完成授权…";
+      btn.textContent = "等待授权…";
+      let attempts = 0;
+      loginPollTimer = setInterval(async () => {
+        attempts++;
+        try {
+          const st = await api(`/api/accounts/login/${encodeURIComponent(currentLoginState)}`);
+          if (st.status === "success") {
+            clearInterval(loginPollTimer); loginPollTimer = null;
+            $("#loginStatus").textContent = `登录成功：${st.nickname || st.uid || ""}`;
+            toast("账号添加成功", "ok");
+            resetLoginUI();
+            $("#addModal").classList.remove("open");
+            await loadAccounts(); await loadOverview(false);
+          } else if (st.status === "error" || st.status === "expired" || st.status === "unknown") {
+            clearInterval(loginPollTimer); loginPollTimer = null;
+            $("#loginStatus").textContent = st.message || "登录失败";
+            btn.disabled = false; btn.textContent = "重新开始登录";
+          } else if (st.message) {
+            $("#loginStatus").textContent = st.message;
+          }
+        } catch (_) {}
+        if (attempts > 510) {
+          clearInterval(loginPollTimer); loginPollTimer = null;
+          $("#loginStatus").textContent = "轮询超时，请重新开始";
+          btn.disabled = false; btn.textContent = "重新开始登录";
+        }
+      }, 1200);
+    } catch (err) {
+      $("#loginStatus").textContent = `获取登录链接失败：${err.message}`;
+      btn.disabled = false; btn.textContent = "开始登录";
+    }
+  });
+  $("#btnCopyAuthUrl").addEventListener("click", async () => {
+    const v = $("#inpAuthUrl").value;
+    if (!v) return;
+    try { await navigator.clipboard.writeText(v); toast("已复制登录链接", "ok", 1500); }
+    catch (_) { $("#inpAuthUrl").select(); document.execCommand("copy"); toast("已复制登录链接", "ok", 1500); }
+  });
+
+  $("#btnPasteSave").addEventListener("click", async () => {
+    const raw = $("#inpPasteSession").value.trim();
+    const status = $("#pasteStatus");
+    if (!raw) { status.textContent = "请先粘贴 session JSON"; return; }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (err) { status.textContent = `JSON 解析失败：${err.message}`; return; }
+    const label = $("#inpPasteLabel").value.trim() || undefined;
+    status.textContent = "保存中…";
+    try {
+      await api("/api/accounts", {method:"POST", body: JSON.stringify({session: parsed, label})});
+      status.textContent = "已保存";
+      toast("账号添加成功", "ok");
+      $("#inpPasteSession").value = ""; $("#inpPasteLabel").value = "";
+      $("#addModal").classList.remove("open");
+      await loadAccounts(); await loadOverview(false);
+    } catch (err) {
+      status.textContent = `保存失败：${err.message}`;
+    }
+  });
+
+  $$("[data-close]").forEach(b => b.addEventListener("click", () => {
+    const id = b.dataset.close;
+    $("#" + id).classList.remove("open");
+    if (id === "addModal") resetLoginUI();
+  }));
+  $$(".modal-mask").forEach(m => m.addEventListener("mousedown", (e) => {
+    if (e.target === m) { m.classList.remove("open"); if (m.id === "addModal") resetLoginUI(); }
+  }));
+
+  // ------------------------------------------------------------------ 签到
+  async function loadCheckin() {
+    try {
+      const d = await api("/api/checkin");
+      $("#chkEnabled").checked = !!d.enabled;
+      $("#inpHours").value = (d.hours || []).join(", ");
+      $("#schedulerHint").textContent = d.scheduler_running ? "调度线程运行中" : "调度线程未运行";
+      const checked = d.accounts.filter(a => a.checked_today).length;
+      $("#checkinSummary").innerHTML = [
+        ["自动签到", d.enabled ? "已启用" : "已关闭"],
+        ["每日整点", (d.hours || []).map(h => String(h).padStart(2,"0") + ":00").join(" / ") || "—"],
+        ["今日已签", `${checked} / ${d.accounts.length}`],
+        ["调度线程", d.scheduler_running ? "运行中" : "未运行"],
+      ].map(([k,v]) => `<div><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+      $("#checkinLastRun").textContent = d.last_run ? `最近自动执行：${d.last_run}` : "尚无自动执行记录";
+      const list = $("#checkinList");
+      if (!d.accounts.length) {
+        list.innerHTML = `<div class="empty"><div class="big">✓</div>还没有账号</div>`;
+      } else {
+        list.innerHTML = d.accounts.map(a => {
+          const map = { checked: ["ok","已签到"], already: ["ok","今日已签到"], pending: ["warn","处理中"], failed: ["bad","失败"] };
+          let chip = `<span class="chip">未签到</span>`;
+          if (a.last_checkin_result) {
+            const [cls, txt] = map[a.last_checkin_result] || ["", a.last_checkin_result];
+            chip = `<span class="chip ${cls}">${esc(txt)}</span>`;
+          }
+          return `<div class="check-row">
+            <div class="who">${esc(a.label)}</div>
+            ${a.enabled ? "" : `<span class="chip">已停用</span>`}
+            ${chip}
+            ${a.checked_today && a.last_checkin ? `<span style="font-size:12px;color:var(--muted)">${esc(a.last_checkin)}</span>` : ""}
+            <div class="res">${esc(a.last_checkin_detail || (a.checked_today ? "今日已签到" : "尚未签到"))}</div>
+            <button class="btn sm" data-checkin-id="${esc(a.id)}" ${a.enabled ? "" : "disabled"}>立即签到</button>
+          </div>`;
+        }).join("");
+      }
+      const last = d.last_summary || [];
+      if (last.length) {
+        $("#checkinLastRun").textContent += ` · ${last.filter(x => x.ok).length}/${last.length} 成功`;
+      }
+    } catch (err) { toast(`加载签到状态失败：${err.message}`, "bad"); }
+  }
+
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-checkin-id]");
+    if (!btn) return;
+    btn.disabled = true; btn.innerHTML = `<span class="spin"></span>`;
+    try {
+      const r = await api(`/api/accounts/${encodeURIComponent(btn.dataset.checkinId)}/checkin`, {method:"POST"});
+      const res = r.result || {};
+      if (r.ok) toast(`签到成功：${res.msg || res.state || "OK"}`, "ok");
+      else toast(`签到未成功：${res.msg || res.error || res.state || "未知原因"}`, "warn", 4800);
+    } catch (err) { toast(`签到失败：${err.message}`, "bad"); }
+    finally { btn.disabled = false; btn.textContent = "立即签到"; await loadCheckin(); }
+  });
+
+  $("#btnSaveCheckin").addEventListener("click", async () => {
+    const hours = $("#inpHours").value.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean).map(Number);
+    try {
+      await api("/api/checkin/settings", {method:"POST", body: JSON.stringify({
+        checkin_enabled: $("#chkEnabled").checked,
+        checkin_hours: hours,
+      })});
+      toast("签到设置已保存", "ok");
+      await loadCheckin();
+    } catch (err) { toast(`保存失败：${err.message}`, "bad"); }
+  });
+  $("#btnCheckinAll").addEventListener("click", async () => {
+    const btn = $("#btnCheckinAll");
+    btn.disabled = true; btn.innerHTML = `<span class="spin"></span>签到中…`;
+    try {
+      const r = await api("/api/accounts/checkin-all", {method:"POST"});
+      const okN = (r.results || []).filter(x => x.ok).length;
+      toast(`批量签到完成：${okN} / ${(r.results||[]).length} 成功`, r.ok ? "ok" : "warn", 4200);
+      await loadCheckin(); await loadAccounts();
+    } catch (err) { toast(`批量签到失败：${err.message}`, "bad"); }
+    finally { btn.disabled = false; btn.textContent = "立即全部签到"; }
+  });
+  $("#btnCheckinRefresh").addEventListener("click", loadCheckin);
+
+  // ------------------------------------------------------------------ 日志
+  async function loadLogs() {
+    const lines = $("#selLogLines").value;
+    try {
+      const d = await api(`/api/logs?lines=${encodeURIComponent(lines)}`);
+      const tbody = $("#logsBody");
+      if (!d.lines || !d.lines.length) {
+        tbody.innerHTML = `<tr><td colspan="4"><div class="empty">暂无日志</div></td></tr>`;
+        return;
+      }
+      tbody.innerHTML = d.lines.slice().reverse().map(l => {
+        const lv = (l.level || "").toUpperCase();
+        const lvCls = lv === "ERROR" ? "bad" : (lv === "WARNING" || lv === "WARN" ? "warn" : "blue");
+        return `<tr class="row-hover">
+          <td class="mono" style="white-space:nowrap">${esc(shortTime(l.time))}</td>
+          <td><span class="chip ${lvCls}">${esc(lv || "LOG")}</span></td>
+          <td><span class="mono">${esc(l.event)}</span></td>
+          <td style="word-break:break-word;color:#374151">${esc(l.summary)}</td>
+        </tr>`;
+      }).join("");
+    } catch (err) { toast(`加载日志失败：${err.message}`, "bad"); }
+  }
+  $("#btnLogsRefresh").addEventListener("click", loadLogs);
+  $("#selLogLines").addEventListener("change", loadLogs);
+
+  // ------------------------------------------------------------------ 设置
+  function renderSettings(d) {
+    if (!d) return;
+    const rl = d.rate_limiter || {};
+    $("#settingsKv").innerHTML = [
+      ["上游熔断（breaker）", d.breaker_enabled ? "已开启" : "已关闭（默认，不因 6004 拦截请求）"],
+      ["熔断记录数", String(d.breaker_count ?? 0)],
+      ["全局限速 rate_qps", String(rl.rate_qps ?? 0)],
+      ["突发 burst", String(rl.burst ?? 0)],
+      ["抖动 jitter", `${rl.jitter_seconds ?? 0} s`],
+      ["排队请求数", String(rl.queued_requests ?? 0)],
+      ["可用令牌数", String(rl.available_tokens ?? 0)],
+      ["自动签到", d.checkin.enabled ? "已启用" : "已关闭"],
+      ["签到整点", (d.checkin.hours || []).map(h => String(h).padStart(2,"0") + ":00").join(" / ")],
+    ].map(([k,v]) => `<div><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+    $("#breakerBanner").innerHTML = d.breaker_enabled
+      ? "熔断已开启：同一个 模型×endpoint 被上游 429/连续 5xx 后会快速失败。"
+      : "熔断当前关闭：上游限频只在<b>单个账号</b>上记冷却并自动换号，不会把整个网关挡在门外。";
+    $("#breakerKv").innerHTML = [
+      ["当前熔断条目", String(d.breaker_count ?? 0)],
+      ["上游熔断行为", d.breaker_enabled ? "开启" : "关闭"],
+    ].map(([k,v]) => `<div><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+  }
+  $("#btnClearBreaker").addEventListener("click", async () => {
+    try {
+      const r = await api("/v1/breaker", {method:"DELETE"});
+      toast(`已清除 ${r.cleared ?? 0} 条熔断记录`, "ok");
+      await loadOverview();
+    } catch (err) { toast(`清除失败：${err.message}`, "bad"); }
+  });
+
+  // ------------------------------------------------------------------ 刷新
+  async function loadOverview(alsoAccounts=true) {
+    // avoid duplicate loadAccounts when called from switchPage
+    try {
+      const d = await api("/api/overview");
+      overviewCache = d;
+      $("#liveText").textContent = "网关在线";
+      $("#livePill").className = "pill";
+      $("#realmChip").textContent = `${d.realm_short || d.realm.toUpperCase()} · ${d.realm_label}`;
+      $("#sideMeta").innerHTML = `${esc(d.realm_short)} 网关<br>${esc(d.endpoint)}<br>运行 ${esc(fmtDur(d.uptime_seconds))}`;
+      const accTotal = d.accounts_total, accAvail = d.accounts_available, accBlocked = d.accounts_blocked;
+      const stats = [
+        { l: "可用账号", n: `${accAvail}<small> / ${accTotal}</small>`,
+          sub: accBlocked ? `${accBlocked} 个达上限 · 冷却中 ${d.accounts_cooling}` : `启用 ${d.accounts_enabled} · 冷却 ${d.accounts_cooling}`,
+          cls: accAvail > 0 ? "good" : "bad" },
+        { l: "今日请求", n: fmtNum(d.usage_today.requests), sub: `日期 ${d.usage_today.date}` },
+        { l: "今日 Tokens", n: fmtNum(d.usage_today.tokens), sub: "全部账号合计" },
+        { l: "上游熔断", n: d.breaker_enabled ? (d.breaker_count ? `${d.breaker_count}<small> 条</small>` : "开启") : "已关闭",
+          sub: d.breaker_enabled ? `${d.breaker_count} 条熔断记录` : "不再按 6004 拦请求", cls: d.breaker_enabled ? "warn" : "good" },
+        { l: "全局限速", n: Number(d.rate_limiter.rate_qps) > 0 ? `${d.rate_limiter.rate_qps}<small> QPS</small>` : "不限速",
+          sub: Number(d.rate_limiter.rate_qps) > 0 ? `burst ${d.rate_limiter.burst} · jitter ${d.rate_limiter.jitter_seconds}s` : "rate_qps = 0" },
+        { l: "今日签到", n: `${d.checkin.checked_today}<small> / ${d.checkin.total}</small>`,
+          sub: d.checkin.enabled ? `自动 ${d.checkin.hours.map(h => String(h).padStart(2,"0")+":00").join(" / ")}` : "自动签到已关闭",
+          cls: d.checkin.enabled ? "" : "warn" },
+      ];
+      $("#overviewStats").innerHTML = stats.map(s => `
+        <div class="stat ${s.cls||""}">
+          <div class="l">${esc(s.l)}</div>
+          <div class="n">${s.n}</div>
+          <div class="sub">${esc(s.sub)}</div>
+        </div>`).join("");
+      const rl = d.rate_limiter;
+      $("#gatewayKv").innerHTML = [
+        ["版本区域", `${d.realm_label}（${d.realm_short}）`],
+        ["上游 Endpoint", `<span class="mono">${esc(d.endpoint)}</span>`],
+        ["认证 Platform", `<span class="mono">${esc(d.platform)}</span>`],
+        ["运行时长", fmtDur(d.uptime_seconds)],
+        ["熔断器", d.breaker_enabled ? `开启（${d.breaker_count} 条记录）` : "关闭（默认）"],
+        ["全局限速", Number(rl.rate_qps) > 0 ? `${rl.rate_qps} QPS / burst ${rl.burst} / jitter ${rl.jitter_seconds}s` : "关闭（0 QPS 不限速）"],
+        ["日志文件", `<span class="mono">${esc(d.log_file || "—")}</span>`],
+        ["签到调度", d.checkin_status.scheduler_running ? "线程运行中" : (d.checkin.enabled ? "未启动" : "已关闭")],
+      ].map(([k,v]) => `<div><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join("");
+      if (alsoAccounts) await loadAccounts();
+      renderOverviewAccounts();
+      renderSettings(d);
+    } catch (err) {
+      $("#liveText").textContent = "无法连接";
+      $("#livePill").className = "pill off";
+    }
+  }
+
+  $("#btnRefreshOverview").addEventListener("click", () => loadOverview());
+  $("#btnAccountsRefresh").addEventListener("click", loadAccounts);
+
+  // init
+  loadOverview();
+  setInterval(() => {
+    if (document.hidden) return;
+    if (currentPage === "overview") loadOverview();
+    else if (currentPage === "accounts") loadAccounts();
+    else if (currentPage === "checkin") loadCheckin();
+  }, 12000);
+})();
+</script>
+</body>
+</html>

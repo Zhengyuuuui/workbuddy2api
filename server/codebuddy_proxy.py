@@ -46,11 +46,16 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 import uvicorn
 from dsml_parser import DSMLStreamBuffer, parse_all_tool_calls, remove_all_tool_call_markers
 
 from codebuddy_client_demo import CodeBuddyClient, CodeBuddyError
+from account_pool import (
+    AccountPool,
+    AccountPoolError,
+    is_rate_limit_error,
+)
 
 # 尝试导入高级功能模块（可选）
 try:
@@ -152,10 +157,13 @@ class ProxyState:
         verbose_llm: bool = False,
         logger: logging.Logger | None = None,
         device_token: str | None = None,
-        rate_qps: float = 3.0,
+        rate_qps: float = 0.0,
         rate_burst: int = 10,
-        rate_jitter: float = 0.5,
+        rate_jitter: float = 0.0,
         credit_burn_threshold: float = 0.3,
+        breaker_enabled: bool = False,
+        pool: AccountPool | None = None,
+        accounts_file: pathlib.Path | None = None,
     ):
         self.client = client
         self.mock_dir = mock_dir
@@ -167,9 +175,20 @@ class ProxyState:
         self.started_at = time.time()
         # 官方 IDE 设备指纹令牌（x-device-token）；None 表示不发送该头
         self.device_token = device_token
-        # P2：全局限速器（全局单例）+ 429/5xx 熔断器（按 endpoint×model 隔离）
+        # P2：全局限速器（默认关闭 = 0 QPS 不限速、无抖动）+ 熔断器（默认关闭）
         self.rate_limiter = RateLimiter(rate_qps=rate_qps, burst=rate_burst, jitter=rate_jitter)
         self.breaker = UpstreamCircuitBreaker()
+        # 2026-12 起熔断默认关闭：上游 6004 限频是账号级而非全局，
+        # 多账号池会按账号冷却轮换，不需要把整个网关挡在门外。
+        self.breaker_enabled = bool(breaker_enabled)
+        # 多账号池：真实运行用持久化账号文件；mock/测试模式用内存单账号池
+        if pool is not None:
+            self.pool = pool
+        elif mock_dir is not None:
+            self.pool = AccountPool.ephemeral(client)
+        else:
+            self.pool = AccountPool.for_client(
+                client, accounts_file=accounts_file, device_token=device_token)
         # P2：消耗速率监控——滑动窗口（最近 10 分钟）(timestamp, 估算消耗)
         self.credit_burn_threshold = credit_burn_threshold
         self._usage_events: deque[tuple[float, float, float]] = deque()
@@ -189,6 +208,41 @@ class ProxyState:
     def ensure_auth(self) -> None:
         if self.mock_dir is None:
             self.client.ensure_authenticated()
+
+    # P2 熔断器默认关闭（只保留观测 / 手动开关）。这些薄封装让请求路径
+    # 统一经过 state，不必到处判断 breaker_enabled。
+    def breaker_check(self, endpoint: str, model: str) -> tuple[bool, float]:
+        if not self.breaker_enabled:
+            return False, 0.0
+        return self.breaker.check(endpoint, model)
+
+    def breaker_trip(self, endpoint: str, model: str, reset_at: float | None = None,
+                     reason: str = "") -> float:
+        if not self.breaker_enabled:
+            return 0.0
+        return self.breaker.trip(endpoint, model, reset_at, reason=reason)
+
+    def breaker_note_success(self, endpoint: str, model: str) -> None:
+        if self.breaker_enabled:
+            self.breaker.note_success(endpoint, model)
+
+    def breaker_note_5xx(self, endpoint: str, model: str) -> tuple[bool, float]:
+        if not self.breaker_enabled:
+            return False, 0.0
+        return self.breaker.note_5xx(endpoint, model)
+
+    def acquire_account(self, conv_id: str, model: str,
+                        exclude_ids: set[str] | None = None):
+        """从多账号池选一个账号；失败时抛 HTTPException（结构化错误）。"""
+        try:
+            return self.pool.acquire(conv_id=conv_id, model=model, exclude_ids=exclude_ids)
+        except AccountPoolError as exc:
+            diagnostic("account_pool_reject", model=model, error_type=exc.error_type,
+                       message=str(exc)[:200])
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error": {"message": str(exc), "type": exc.error_type, **exc.extra}},
+            ) from exc
 
     @staticmethod
     def _conversation_fingerprint(body: dict[str, Any]) -> str:
@@ -743,6 +797,18 @@ def _looks_like_transient_reject(collected: dict[str, Any]) -> bool:
     return int(collected.get("_upstream_frames") or 0) == 0
 
 
+def _http_exception_message(exc: HTTPException) -> str:
+    """把 HTTPException.detail 里的错误文本抽出来，用于识别上游限频。"""
+    detail = getattr(exc, "detail", None)
+    if isinstance(detail, dict):
+        err = detail.get("error") if isinstance(detail.get("error"), dict) else detail
+        try:
+            return json.dumps(err, ensure_ascii=False) + " " + str(err.get("message") or "")
+        except (TypeError, ValueError):
+            return str(err)
+    return str(detail or "")
+
+
 def _pick_retry_model(state: ProxyState, current: str) -> str | None:
     """挑一个不同于 current 的重试模型（优先最便宜档位，跳过补全/重写类专用模型）。
 
@@ -912,14 +978,17 @@ def log_upstream_response(protocol: str, text: str, **stats) -> None:
 @app.get("/health")
 async def health():
     state = get_state()
-    auth = {} if state.mock_dir is not None else (state.client.session.get("auth") or {})
-    expires = int(auth.get("expiresAt") or 0)
+    accounts = state.pool.public_accounts() if state.pool is not None else []
     return {
         "status": "ok",
-        "authenticated": bool(auth.get("accessToken")),
-        "token_valid": not expires or expires > int(time.time() * 1000),
+        "realm": state.pool.realm if state.pool is not None else None,
+        "authenticated": any(a.get("has_access_token") for a in accounts),
+        "token_valid": any(a.get("token_valid") for a in accounts),
+        "accounts_total": len(accounts),
+        "accounts_available": sum(1 for a in accounts if a.get("available")),
         "uptime_seconds": int(time.time() - state.started_at),
         "rate_limiter": state.rate_limiter.status(),
+        "breaker_enabled": state.breaker_enabled,
     }
 
 
@@ -1588,14 +1657,95 @@ async def create_message(request: Request):
 # 核心：转发请求到上游
 # ============================================================================
 
+def _build_upstream_headers(
+    state: "ProxyState",
+    client: Any,
+    upstream_body: dict[str, Any],
+    conv_id: str,
+) -> tuple[str, dict[str, str]]:
+    """按选中的账号客户端构造上游 URL 与请求头。"""
+    url = client.endpoint + "/v2/chat/completions"
+    model = upstream_body.get("model", "")
+    finger_headers = official_ide_headers(
+        model, conv_id, client.platform, device_token=state.device_token or ""
+    )
+    msg_id = _hex32()
+    req_id = _hex32()
+    trace_id = state.get_trace_id(conv_id)
+    span_id = _hex16()
+
+    if client.platform == "workbuddy-ai":
+        # 国际版：对齐官方 chat 抓包指纹（WorkBuddy/5.5.2，2026-09-25 两次实测）
+        client_headers = {
+            "user-agent": INTL_CLIENT_UA,
+            "x-ide-name": "WorkBuddy",
+            "x-ide-type": "WorkBuddy",
+            "x-ide-version": INTL_IDE_VERSION,
+            "x-agent-intent": "craft",
+            "x-agent-purpose": "conversation",
+            "x-agent-type": "main",
+            "x-private-data": "true",
+            "x-codebuddy-request": "1",
+            "x-product": "SaaS",
+            "x-conversation-id": conv_id,
+            "accept": "application/json",
+        }
+    else:
+        # 国内：CodeBuddyIDE/4.12.0 指纹（不引入行为变化）
+        client_headers = {
+            "user-agent": f"CodeBuddyIDE/{OFFICIAL_IDE_VERSION} CodeBuddy/{OFFICIAL_IDE_VERSION}",
+            "x-ide-name": "CodeBuddyIDE",
+            "x-ide-type": "CodeBuddyIDE",
+            "x-ide-version": OFFICIAL_IDE_VERSION,
+            "x-product": "SaaS",
+            "x-product-code": "codebuddy",
+            "x-product-version": OFFICIAL_IDE_VERSION,
+            "x-env-id": "production",
+            "x-agent-intent": "craft",
+            "x-model-id": model,
+            "x-conversation-id": conv_id,
+        }
+
+    base_headers = {
+        **client.auth_headers(),
+        "Content-Type": "application/json",
+        **client_headers,
+        "x-conversation-message-id": msg_id,
+        "x-conversation-request-id": req_id,
+        # 官方国际版 chat：X-Request-ID 与 X-Conversation-Message-ID 同值；
+        # 国内版：X-Request-ID 与 X-Conversation-Request-ID 同值。按平台对齐。
+        "x-request-id": msg_id if client.platform == "workbuddy-ai" else req_id,
+        "x-b3-traceid": trace_id,
+        "x-b3-spanid": span_id,
+        "x-b3-parentspanid": state.get_parent_span_id(conv_id, span_id),
+        "x-b3-sampled": "1",
+        "b3": f"{trace_id}-{span_id}-1",
+        "x-trace-id": trace_id,
+        "traceparent": f"00-{trace_id}-{span_id}-01",
+        "x-root-request-id": req_id,
+        "x-requested-with": "XMLHttpRequest",
+    }
+    if client.platform != "workbuddy-ai":
+        # 国内独有头（国际版官方 chat 不带这些，不加）
+        base_headers["accept"] = "*/*"
+        base_headers["sec-fetch-mode"] = "cors"
+        base_headers["monitor_httpsendtime"] = str(int(time.time() * 1000))
+        base_headers["x-request-trace-id"] = str(uuid.uuid4())
+    # 合并指纹 headers：跳过与 base_headers 大小写冲突的键（避免 httpx 双发拼接）
+    base_keys_lower = {k.lower() for k in base_headers}
+    for k, v in finger_headers.items():
+        if k.lower() not in base_keys_lower:
+            base_headers[k] = v
+    return url, base_headers
+
+
 async def forward_chat(
     body: dict[str, Any],
     protocol: str,
     original: dict[str, Any] | None = None
 ) -> StreamingResponse | JSONResponse:
-    """转发 chat 请求到 CodeBuddy 上游，支持流式和非流式。"""
+    """转发 chat 请求到 CodeBuddy 上游，支持流式和非流式（多账号池调度）。"""
     state = get_state()
-    state.ensure_auth()
     
     # 用原始请求的 stream 意图（协议适配器可能改写 stream 字段，
     # 但客户端的真实意图永远以 original 为准；openai 协议 original 为 None，退回 body）
@@ -1615,14 +1765,15 @@ async def forward_chat(
     
     diagnostic("upstream_request", protocol=protocol, conv_id=conv_id, **body_summary(body))
     
-    # P2 熔断：冷却期内快速失败，不打上游（429 与 5xx 熔断统一拒绝格式）
-    # 用规范化后的 id：同一模型的 "fast-model" 与 "fast-model (x0.34)" 必须
-    # 共用同一熔断器条目，否则换倍率后缀就绕过了熔断。
+    # 多账号池：按会话粘性 + 轮询选账号，自动跳过停用 / 冷却 / 超过自定义限额的账号
     model = upstream_body.get("model", "") or ""
-    tripped, remaining = state.breaker.check(state.client.endpoint, model)
+    account, client = state.acquire_account(conv_id, model)
+    
+    # P2 熔断（默认关闭）：开启时冷却期内快速失败，不打上游
+    tripped, remaining = state.breaker_check(client.endpoint, model)
     if tripped:
         seconds = max(1, math.ceil(remaining))
-        diagnostic("circuit_breaker_reject", endpoint=state.client.endpoint, model=model,
+        diagnostic("circuit_breaker_reject", endpoint=client.endpoint, model=model,
                    remaining_seconds=round(remaining, 1))
         raise HTTPException(
             status_code=429,
@@ -1637,12 +1788,12 @@ async def forward_chat(
         )
     
     # 海外 WorkBuddy AI 要求首条消息必须是 system prompt
-    endpoint = state.client.endpoint.lower()
+    endpoint = client.endpoint.lower()
     overseas = (
         "workbuddy" in endpoint
         or "codebuddy.ai" in endpoint
         or "workbuddy.ai" in endpoint
-        or state.client.platform.lower() == "workbuddy-ai"
+        or client.platform.lower() == "workbuddy-ai"
     )
     if overseas:
         messages = upstream_body.get("messages") or []
@@ -1685,103 +1836,48 @@ async def forward_chat(
         upstream_body["previous_response_id"] = prev_resp_id
     
     
-    url = state.client.endpoint + "/v2/chat/completions"
-    model = upstream_body.get("model", "")
-    finger_headers = official_ide_headers(
-        model, conv_id, state.client.platform, device_token=state.device_token or ""
-    )
-    msg_id = _hex32()
-    req_id = _hex32()
-    trace_id = state.get_trace_id(conv_id)
-    span_id = _hex16()
-    
-    if state.client.platform == "workbuddy-ai":
-        # 国际版：对齐官方 chat 抓包指纹（WorkBuddy/5.5.2，2026-09-25 两次实测）
-        client_headers = {
-            "user-agent": INTL_CLIENT_UA,
-            "x-ide-name": "WorkBuddy",
-            "x-ide-type": "WorkBuddy",
-            "x-ide-version": INTL_IDE_VERSION,
-            "x-agent-intent": "craft",
-            "x-agent-purpose": "conversation",
-            "x-agent-type": "main",
-            "x-private-data": "true",
-            "x-codebuddy-request": "1",
-            "x-product": "SaaS",
-            "x-conversation-id": conv_id,
-            "accept": "application/json",
-        }
-    else:
-        # 国内：CodeBuddyIDE/4.12.0 指纹（不引入行为变化）
-        client_headers = {
-            "user-agent": f"CodeBuddyIDE/{OFFICIAL_IDE_VERSION} CodeBuddy/{OFFICIAL_IDE_VERSION}",
-            "x-ide-name": "CodeBuddyIDE",
-            "x-ide-type": "CodeBuddyIDE",
-            "x-ide-version": OFFICIAL_IDE_VERSION,
-            "x-product": "SaaS",
-            "x-product-code": "codebuddy",
-            "x-product-version": OFFICIAL_IDE_VERSION,
-            "x-env-id": "production",
-            "x-agent-intent": "craft",
-            "x-model-id": model,
-            "x-conversation-id": conv_id,
-        }
-
-    base_headers = {
-        **state.client.auth_headers(),
-        "Content-Type": "application/json",
-        **client_headers,
-        "x-conversation-message-id": msg_id,
-        "x-conversation-request-id": req_id,
-        # 官方国际版 chat：X-Request-ID 与 X-Conversation-Message-ID 同值；
-        # 国内版：X-Request-ID 与 X-Conversation-Request-ID 同值。按平台对齐。
-        "x-request-id": msg_id if state.client.platform == "workbuddy-ai" else req_id,
-        "x-b3-traceid": trace_id,
-        "x-b3-spanid": span_id,
-        "x-b3-parentspanid": state.get_parent_span_id(conv_id, span_id),
-        "x-b3-sampled": "1",
-        "b3": f"{trace_id}-{span_id}-1",
-        "x-trace-id": trace_id,
-        "traceparent": f"00-{trace_id}-{span_id}-01",
-        "x-root-request-id": req_id,
-        "x-requested-with": "XMLHttpRequest",
-    }
-    if state.client.platform != "workbuddy-ai":
-        # 国内独有头（国际版官方 chat 不带这些，不加）
-        base_headers["accept"] = "*/*"
-        base_headers["sec-fetch-mode"] = "cors"
-        base_headers["monitor_httpsendtime"] = str(int(time.time() * 1000))
-        base_headers["x-request-trace-id"] = str(uuid.uuid4())
-    # 合并指纹 headers：跳过与 base_headers 大小写冲突的键（避免 httpx 双发拼接）
-    # 注：finger_headers 与 client_headers 的一致，合并后无实际变化，为兼容旧调用路径保留。
-    base_keys_lower = {k.lower() for k in base_headers}
-    for k, v in finger_headers.items():
-        if k.lower() not in base_keys_lower:
-            base_headers[k] = v
-    headers = base_headers
+    url, headers = _build_upstream_headers(state, client, upstream_body, conv_id)
     
     # P2 全局限速 + 随机抖动：排队等待而非拒绝（发起上游请求前）
     await state.rate_limiter.acquire()
     
     if stream:
-        # 流式：直接转发
+        # 流式：直接转发（账号已在入口选定；限频/失败会在该账号上标记冷却）
         return StreamingResponse(
-            stream_upstream(url, headers, upstream_body, protocol, original),
+            stream_upstream(url, headers, upstream_body, protocol, original,
+                            client=client, account=account),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "close"}
         )
     else:
-        # 非流式：聚合后返回。上游瞬时拒绝（HTTP 200 但一帧都没给）时换模型重试一次，
-        # 复用同一份会话/trace 身份——换号重试若换会话 ID，上游看到的是
-        # 多个并发会话而非一次对话的一次重试。
-        for attempt in range(2):
-            collected = await collect_upstream(url, headers, upstream_body, protocol)
+        # 非流式：聚合后返回。两类重试：
+        # 1) 账号被上游限频（6004/429）→ 换下一个账号（多账号池）
+        # 2) 瞬时拒绝（HTTP 200 但一帧都没给）→ 换模型重试一次（复用同一会话身份）
+        tried_accounts = {account.id}
+        model_retry_left = 1
+        while True:
+            try:
+                collected = await collect_upstream(url, headers, upstream_body, protocol,
+                                                   client=client, account=account)
+            except HTTPException as exc:
+                msg = _http_exception_message(exc)
+                if is_rate_limit_error(msg) and len(tried_accounts) < max(1, len(state.pool.accounts)):
+                    nxt = state.pool.acquire_excluding(tried_accounts, conv_id=conv_id, model=model)
+                    if nxt is not None:
+                        account, client = nxt
+                        tried_accounts.add(account.id)
+                        url, headers = _build_upstream_headers(state, client, upstream_body, conv_id)
+                        diagnostic("account_failover_retry", protocol=protocol,
+                                   account_id=account.id, model=model)
+                        continue
+                raise
             frames = int(collected.pop("_upstream_frames", 0) or 0)
-            alt = None if attempt else _pick_retry_model(state, upstream_body.get("model", ""))
+            alt = _pick_retry_model(state, upstream_body.get("model", "")) if (frames == 0 and model_retry_left > 0) else None
             if frames > 0 or not alt:
                 # 内部字段不外泄
                 collected.pop("_upstream_frames", None)
                 return JSONResponse(content=convert_nonstream(collected, protocol, original))
+            model_retry_left -= 1
             diagnostic("upstream_transient_reject_retry",
                        protocol=protocol, from_model=upstream_body.get("model", ""), to_model=alt)
             upstream_body["model"] = alt
@@ -1790,7 +1886,6 @@ async def forward_chat(
                 headers["x-model-id"] = alt
             # 上游拒收时不要留上一轮的 previous_response_id（否则换模型也会被拒）
             upstream_body.pop("previous_response_id", None)
-
 
 # ============================================================================
 # 异步流式转发（核心改进）
@@ -1827,7 +1922,9 @@ async def stream_upstream(
     headers: dict[str, str],
     body: dict[str, Any],
     protocol: str,
-    original: dict[str, Any] | None
+    original: dict[str, Any] | None,
+    client: Any = None,
+    account: Any = None,
 ):
     """异步流式转发上游响应到客户端。
     
@@ -1837,6 +1934,7 @@ async def stream_upstream(
     3. 记录流开始/进度/完成日志
     """
     state = get_state()
+    client = client or state.client
     stream_start_time = time.time()
     conv_id = (headers or {}).get("x-conversation-id") or ""
     
@@ -1877,28 +1975,35 @@ async def stream_upstream(
         timeout_config = httpx.Timeout(30.0, read=300.0)
         payload, extra_headers = _prepare_upstream_payload(body)
         request_headers = {**headers, **extra_headers}
-        async with httpx.AsyncClient(timeout=timeout_config, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=timeout_config, trust_env=False) as http_client:
             upstream_request = _strip_http_framework_noise(
-                client.build_request("POST", url, headers=request_headers, content=payload),
-                state.client.platform,
+                http_client.build_request("POST", url, headers=request_headers, content=payload),
+                client.platform,
             )
             # httpx 的 send() 是协程：await 后手动 aclose（stream=True 必须关，
             # 否则连接与 SSE 缓冲区不会释放）。不能用 async with 包 send()。
-            resp = await client.send(upstream_request, stream=True)
+            resp = await http_client.send(upstream_request, stream=True)
             try:
                 if resp.status_code != 200:
                     error_body = await resp.aread()
                     error_text = error_body.decode("utf-8", "replace")
-                    endpoint = state.client.endpoint
+                    endpoint = client.endpoint
                     model = body.get("model", "")
                     retry_after: int | None = None
                     if resp.status_code == 429:
                         reset_at = UpstreamCircuitBreaker.parse_reset_at(error_text)
-                        state.breaker.trip(endpoint, model, reset_at, reason="upstream 429 rate limit")
-                        _, rem = state.breaker.check(endpoint, model)
-                        retry_after = max(1, math.ceil(rem))
+                        state.breaker_trip(endpoint, model, reset_at, reason="upstream 429 rate limit")
+                        if account is not None:
+                            state.pool.note_rate_limit(account.id, error_text)
+                        if reset_at is None:
+                            reset_at = time.time() + 300.0
+                        retry_after = max(1, math.ceil(reset_at - time.time()))
                     elif resp.status_code >= 500:
-                        state.breaker.note_5xx(endpoint, model)
+                        if account is not None:
+                            state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
+                        state.breaker_note_5xx(endpoint, model)
+                    elif account is not None:
+                        state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
                     
                     diagnostic("upstream_error", protocol=protocol,
                         status=resp.status_code,
@@ -1933,7 +2038,9 @@ async def stream_upstream(
                     
                     return
                 
-                state.breaker.note_success(state.client.endpoint, body.get("model", ""))
+                if account is not None:
+                    state.pool.note_success(account.id)
+                state.breaker_note_success(client.endpoint, body.get("model", ""))
                 diagnostic("upstream_response", protocol=protocol, status=resp.status_code)
                 
                 # 异步迭代行（自动处理超时和分块）
@@ -1981,6 +2088,9 @@ async def stream_upstream(
                     # "对话一半卡住"的怀疑原因之一。
                     if isinstance(chunk.get("error"), dict):
                         done_seen = True
+                        err_text = _upstream_error_text(chunk["error"])
+                        if account is not None and is_rate_limit_error(err_text):
+                            state.pool.note_rate_limit(account.id, err_text)
                         yield _upstream_stream_error_frame(
                             chunk["error"], protocol,
                             responses_state, anthropic_state)
@@ -2150,7 +2260,7 @@ async def stream_upstream(
             reason=str(exc), elapsed=round(time.time() - stream_start_time, 2))
         state.write_log("stream_watchdog_tripped", protocol=protocol,
             chunks=chunk_count, reason=str(exc))
-        state.breaker.note_5xx(state.client.endpoint, body.get("model", ""))
+        state.breaker_note_5xx(client.endpoint, body.get("model", ""))
 
         message = f"upstream stream stalled: {exc}"
         if protocol == "responses" and responses_state and not finish_emitted:
@@ -2286,6 +2396,8 @@ async def stream_upstream(
         # P2 消耗监控：流正常结束才计入滑动窗口
         if done_seen and upstream_usage:
             state.record_burn(body.get("model", ""), upstream_usage)
+            if account is not None:
+                state.pool.record_usage(account.id, upstream_usage)
         
         # 【日志】流完成
         if state.verbose_llm:
@@ -2309,10 +2421,13 @@ async def collect_upstream(
     url: str,
     headers: dict[str, str],
     body: dict[str, Any],
-    protocol: str
+    protocol: str,
+    client: Any = None,
+    account: Any = None,
 ) -> dict[str, Any]:
     """聚合上游流式响应为单个 JSON 对象（非流式场景）。"""
     state = get_state()
+    client = client or state.client
     conv_id = (headers or {}).get("x-conversation-id") or ""
     
     usage = None
@@ -2331,36 +2446,45 @@ async def collect_upstream(
         timeout_config = httpx.Timeout(30.0, read=300.0)
         payload, extra_headers = _prepare_upstream_payload(body)
         request_headers = {**headers, **extra_headers}
-        async with httpx.AsyncClient(timeout=timeout_config, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=timeout_config, trust_env=False) as http_client:
             upstream_request = _strip_http_framework_noise(
-                client.build_request("POST", url, headers=request_headers, content=payload),
-                state.client.platform,
+                http_client.build_request("POST", url, headers=request_headers, content=payload),
+                client.platform,
             )
-            resp = await client.send(upstream_request, stream=True)
+            resp = await http_client.send(upstream_request, stream=True)
             try:
                 if resp.status_code != 200:
                     error_body = await resp.aread()
                     error_text = error_body.decode("utf-8", "replace")
-                    endpoint = state.client.endpoint
+                    endpoint = client.endpoint
                     model = body.get("model", "")
                     if resp.status_code == 429:
                         reset_at = UpstreamCircuitBreaker.parse_reset_at(error_text)
-                        state.breaker.trip(endpoint, model, reset_at, reason="upstream 429 rate limit")
-                        _, rem = state.breaker.check(endpoint, model)
+                        state.breaker_trip(endpoint, model, reset_at, reason="upstream 429 rate limit")
+                        if account is not None:
+                            state.pool.note_rate_limit(account.id, error_text)
+                        if reset_at is None:
+                            reset_at = time.time() + 300.0
                         raise HTTPException(status_code=429, detail={"error": {
                             "message": error_text[:500] or "upstream rate limited (429)",
                             "type": "upstream_error",
                             "code": 429,
-                            "retry_after": max(1, math.ceil(rem)),
+                            "retry_after": max(1, math.ceil(reset_at - time.time())),
                         }})
                     if resp.status_code >= 500:
-                        state.breaker.note_5xx(endpoint, model)
+                        if account is not None:
+                            state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
+                        state.breaker_note_5xx(endpoint, model)
+                    elif account is not None:
+                        state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
                     raise HTTPException(
                         status_code=resp.status_code,
                         detail={"error": {"message": error_text[:500], "type": "upstream_error"}}
                     )
                 
-                state.breaker.note_success(state.client.endpoint, body.get("model", ""))
+                if account is not None:
+                    state.pool.note_success(account.id)
+                state.breaker_note_success(client.endpoint, body.get("model", ""))
                 
                 # 非 SSE 兜底：上游对 stream:false 可能直接回普通 JSON（content-type 非
                 # text/event-stream）。此时逐行等 data: 永远等不到，会以 chunk_count=0
@@ -2404,6 +2528,8 @@ async def collect_upstream(
                         state.record_response_id(conv_id, upstream_response_id)
                     if usage:
                         state.record_burn(body.get("model", ""), usage)
+                        if account is not None:
+                            state.pool.record_usage(account.id, usage)
                     log_upstream_response(protocol, content, stream=False)
                     return {
                         "id": parsed.get("id") or "chatcmpl-" + uuid.uuid4().hex,
@@ -2442,8 +2568,11 @@ async def collect_upstream(
                     # 上游可能在流内返回错误对象（HTTP 200 之后）。
                     # 不检查就静默吞掉，最终返回空响应。
                     if isinstance(chunk.get("error"), dict):
+                        err_text = _upstream_error_text(chunk["error"])
+                        if account is not None and is_rate_limit_error(err_text):
+                            state.pool.note_rate_limit(account.id, err_text)
                         raise HTTPException(status_code=502, detail={"error": {
-                            "message": _upstream_error_text(chunk["error"]),
+                            "message": err_text,
                             "type": "upstream_error",
                         }})
 
@@ -2521,7 +2650,7 @@ async def collect_upstream(
             reason=str(exc), elapsed=round(time.time() - stream_start_time, 2))
         state.write_log("stream_watchdog_tripped", protocol=protocol,
             frames=frame_count, reason=str(exc))
-        state.breaker.note_5xx(state.client.endpoint, body.get("model", ""))
+        state.breaker_note_5xx(client.endpoint, body.get("model", ""))
         raise HTTPException(
             status_code=504,
             detail={"error": {
@@ -2552,6 +2681,8 @@ async def collect_upstream(
     # P2 消耗监控：成功聚合后计入滑动窗口
     if usage:
         state.record_burn(body.get("model", ""), usage)
+        if account is not None:
+            state.pool.record_usage(account.id, usage)
     
     # 【日志】收集完成
     if state.verbose_llm:
@@ -2668,6 +2799,214 @@ def convert_nonstream(data: dict[str, Any], protocol: str, original: dict[str, A
 # 启动
 # ============================================================================
 
+# ============================================================================
+# Web Console（多账号 / 签到 / 限额 / 日志）
+# ============================================================================
+
+WEB_DIR = pathlib.Path(__file__).resolve().parent / "web"
+CONSOLE_HTML = WEB_DIR / "console.html"
+
+_LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] ([^:]+): (.*)$")
+
+
+def _pool_error(exc: AccountPoolError) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status_code,
+        detail={"error": {"message": str(exc), "type": exc.error_type}},
+    )
+
+
+@app.get("/", response_class=HTMLResponse)
+@app.get("/console", response_class=HTMLResponse)
+async def console_page():
+    try:
+        return HTMLResponse(CONSOLE_HTML.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return HTMLResponse(f"<h1>控制台文件缺失</h1><p>{exc}</p>", status_code=500)
+
+
+@app.get("/api/overview")
+async def api_overview():
+    state = get_state()
+    pool = state.pool
+    data = pool.overview()
+    data.update({
+        "uptime_seconds": int(time.time() - state.started_at),
+        "breaker_enabled": state.breaker_enabled,
+        "breaker_count": len(state.breaker.snapshot()),
+        "rate_limiter": state.rate_limiter.status(),
+        "platform": state.client.platform,
+        "log_file": str(state.log_file) if state.log_file else None,
+        "checkin_status": pool.checkin_status(),
+    })
+    return data
+
+
+@app.get("/api/accounts")
+async def api_accounts():
+    state = get_state()
+    return {
+        "realm": state.pool.realm,
+        "realm_label": state.pool.cfg["label"],
+        "accounts": state.pool.public_accounts(),
+    }
+
+
+@app.post("/api/accounts")
+async def api_add_account(request: Request):
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(400, detail={"error": {"message": "请求体必须是合法 JSON", "type": "invalid_request"}})
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail={"error": {"message": "请求体必须是 JSON 对象", "type": "invalid_request"}})
+    state = get_state()
+    try:
+        if isinstance(payload.get("session"), dict):
+            session_data = payload["session"]
+            label = payload.get("label")
+        elif isinstance(payload.get("auth"), dict) or payload.get("accessToken"):
+            session_data = payload
+            label = payload.get("label")
+        else:
+            raise AccountPoolError("请粘贴 session JSON（包含 auth.accessToken）", status_code=400,
+                                   error_type="invalid_request")
+        account = state.pool.add_from_session(session_data, label=label)
+        return {"ok": True, "account": account}
+    except AccountPoolError as exc:
+        raise _pool_error(exc) from exc
+
+
+@app.post("/api/accounts/login")
+async def api_login_start(request: Request):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    try:
+        return await asyncio.to_thread(get_state().pool.start_login, payload.get("platform"))
+    except AccountPoolError as exc:
+        raise _pool_error(exc) from exc
+
+
+@app.get("/api/accounts/login/{login_state}")
+async def api_login_status(login_state: str):
+    return get_state().pool.login_status(login_state)
+
+
+@app.patch("/api/accounts/{acc_id}")
+async def api_update_account(acc_id: str, request: Request):
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(400, detail={"error": {"message": "请求体必须是合法 JSON", "type": "invalid_request"}})
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail={"error": {"message": "请求体必须是 JSON 对象", "type": "invalid_request"}})
+    try:
+        account = get_state().pool.update_account(acc_id, payload)
+        return {"ok": True, "account": account}
+    except AccountPoolError as exc:
+        raise _pool_error(exc) from exc
+
+
+@app.delete("/api/accounts/{acc_id}")
+async def api_delete_account(acc_id: str):
+    if not get_state().pool.delete_account(acc_id):
+        raise HTTPException(404, detail={"error": {"message": "账号不存在", "type": "not_found"}})
+    return {"ok": True}
+
+
+@app.post("/api/accounts/checkin-all")
+async def api_checkin_all():
+    results = await asyncio.to_thread(get_state().pool.checkin_all, "manual")
+    return {"ok": all(r.get("ok") for r in results), "results": results}
+
+
+@app.post("/api/accounts/{acc_id}/checkin")
+async def api_checkin_account(acc_id: str):
+    result = await asyncio.to_thread(get_state().pool.checkin, acc_id, "manual")
+    return {"ok": bool(result.get("ok")), "result": result}
+
+
+@app.get("/api/checkin")
+async def api_checkin_status():
+    return get_state().pool.checkin_status()
+
+
+@app.post("/api/checkin/settings")
+async def api_checkin_settings(request: Request):
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(400, detail={"error": {"message": "请求体必须是合法 JSON", "type": "invalid_request"}})
+    if not isinstance(payload, dict):
+        raise HTTPException(400, detail={"error": {"message": "请求体必须是 JSON 对象", "type": "invalid_request"}})
+    try:
+        settings = get_state().pool.save_settings(payload)
+        return {"ok": True, "settings": settings,
+                "status": get_state().pool.checkin_status()}
+    except AccountPoolError as exc:
+        raise _pool_error(exc) from exc
+
+
+@app.get("/api/logs")
+async def api_logs(lines: int = 80):
+    state = get_state()
+    path = state.log_file
+    lines = max(1, min(int(lines or 80), 300))
+    if not path:
+        return {"lines": []}
+    p = pathlib.Path(path)
+    if not p.exists():
+        return {"lines": []}
+    try:
+        with p.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 192 * 1024))
+            raw = f.read().decode("utf-8", "replace")
+    except OSError:
+        return {"lines": []}
+    out = []
+    for line in raw.splitlines()[-lines:]:
+        m = _LOG_LINE_RE.match(line)
+        if not m:
+            if line.strip():
+                out.append({"time": "", "level": "", "event": "raw", "summary": line[:300]})
+            continue
+        ts, level, event, rest = m.groups()
+        detail: dict[str, Any] = {}
+        try:
+            parsed = json.loads(rest)
+            if isinstance(parsed, dict):
+                detail = parsed
+            else:
+                detail = {"value": parsed}
+        except (json.JSONDecodeError, ValueError):
+            detail = {"value": rest[:300]}
+        keys = ("protocol", "model", "status", "error", "detail", "reason", "message",
+                "error_type", "account_id", "from_model", "to_model", "remaining_seconds",
+                "content_length", "chunks", "duration", "safety_message_detected", "conv_id")
+        summary_parts = []
+        for k in keys:
+            v = detail.get(k)
+            if v in (None, "", False):
+                continue
+            sv = str(v)
+            if k == "detail":
+                sv = sv[:160]
+            summary_parts.append(f"{k}={sv}")
+        out.append({
+            "time": ts,
+            "level": level,
+            "event": event,
+            "summary": " ".join(summary_parts)[:500],
+        })
+    return {"lines": out}
+
+
 def main():
     global proxy_state
     
@@ -2701,12 +3040,19 @@ def main():
                         help="x-device-token：裸 token 值、JSON 文件（extract_device_token.py --output）"
                              "或其路径；也可用 CODEBUDDY_DEVICE_TOKEN 环境变量。"
                              "缺省时尝试自动发现（官方 IDE 下大概率找不到，见 extract 脚本注释）")
-    parser.add_argument("--rate-qps", type=float, default=3.0,
-                        help="全局限速：持续 QPS（令牌桶补充速率，默认 3.0，0 表示不限速）")
+    parser.add_argument("--accounts-file", type=pathlib.Path, default=None,
+                        help="多账号池文件（默认 ~/.workbuddy2api/<realm>/accounts.json）；"
+                             "首次启动自动把 --session-file 导入为 default 账号")
+    parser.add_argument("--enable-breaker", action="store_true",
+                        help="启用上游熔断（默认关闭，避免上游限频把整个网关卡死）")
+    parser.add_argument("--no-auto-checkin", action="store_true",
+                        help="不启动每日自动签到调度线程（默认启动，可在控制台开关）")
+    parser.add_argument("--rate-qps", type=float, default=0.0,
+                        help="全局限速：持续 QPS（令牌桶补充速率，默认 0 = 不限速）")
     parser.add_argument("--rate-burst", type=int, default=10,
                         help="全局限速：突发容量（默认 10，超出部分排队等待）")
-    parser.add_argument("--rate-jitter", type=float, default=0.5,
-                        help="每请求随机抖动上限（秒，默认 0.5，0 关闭）")
+    parser.add_argument("--rate-jitter", type=float, default=0.0,
+                        help="每请求随机抖动上限（秒，默认 0 关闭）")
     parser.add_argument("--credit-burn-threshold", type=float, default=0.3,
                         help="消耗速率告警阈值：10 分钟窗口消耗占剩余额度比例（默认 0.3）。"
                              "拿不到上游 credits 时改用 token 兜底阈值 "
@@ -2751,15 +3097,25 @@ def main():
         rate_burst=args.rate_burst,
         rate_jitter=args.rate_jitter,
         credit_burn_threshold=args.credit_burn_threshold,
+        breaker_enabled=args.enable_breaker,
+        accounts_file=args.accounts_file,
     )
+    
+    # 自动签到调度线程（持久化账号池 + 非 mock 模式）
+    if args.mock_dir is None and not args.no_auto_checkin:
+        proxy_state.pool.start_scheduler()
     
     # 启动信息输出到 stdout
     print(f"CodeBuddy proxy listening on http://{args.host}:{args.port}")
-    print("Endpoints: /v1/models /v1/chat/completions /v1/responses /v1/messages /v1/credits /v1/breaker /health")
+    print(f"Console:   http://{args.host}:{args.port}/  (realm={proxy_state.pool.realm}, "
+          f"accounts={len(proxy_state.pool.accounts)})")
+    print("Endpoints: / /console /v1/models /v1/chat/completions /v1/responses /v1/messages /v1/credits /v1/breaker /health /api/*")
     
     # 同时记录到日志
     logger.info(f"CodeBuddy proxy listening on http://{args.host}:{args.port}")
-    logger.info("Endpoints: /v1/models /v1/chat/completions /v1/responses /v1/messages /v1/credits /v1/breaker /health")
+    logger.info(f"Console: http://{args.host}:{args.port}/ (realm={proxy_state.pool.realm}, "
+                f"accounts={len(proxy_state.pool.accounts)})")
+    logger.info("Endpoints: / /console /v1/models /v1/chat/completions /v1/responses /v1/messages /v1/credits /v1/breaker /health /api/*")
     
     # 启动 uvicorn
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

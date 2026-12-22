@@ -137,6 +137,12 @@ class _FakeState:
         def check(*a, **kw):
             return False, 0.0
 
+    def breaker_note_success(self, *a, **kw):
+        pass
+
+    def breaker_note_5xx(self, *a, **kw):
+        return False, 0.0
+
     def ensure_auth(self):
         pass
 

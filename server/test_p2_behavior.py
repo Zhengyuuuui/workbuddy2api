@@ -216,10 +216,12 @@ class TestRateLimiter:
         client = CodeBuddyClient("https://upstream.test", platform="VSCode",
                                  session_file=tmp_path / "session.json")
         state = ProxyState(client=client, mock_dir=tmp_path, log_file=None)
-        assert state.rate_limiter.rate_qps == 3.0
+        # 2026-12 放宽默认保护：全局限速默认关闭（0 QPS、无抖动），熔断默认关闭
+        assert state.rate_limiter.rate_qps == 0.0
         assert state.rate_limiter.burst == 10
-        assert state.rate_limiter.jitter == 0.5
+        assert state.rate_limiter.jitter == 0.0
         assert state.credit_burn_threshold == 0.3
+        assert state.breaker_enabled is False
 
 
 # ============================================================================
@@ -305,6 +307,9 @@ class Harness:
         kwargs.setdefault("rate_qps", 100.0)
         kwargs.setdefault("rate_burst", 100)
         kwargs.setdefault("rate_jitter", 0.0)
+        # 本文件下半部分专门验证熔断端到端行为；默认模式（关闭）由
+        # TestCircuitBreakerDisabled 覆盖
+        kwargs.setdefault("breaker_enabled", True)
         return ProxyState(client=client, mock_dir=self.tmp_path, log_file=None, **kwargs)
 
     def attach_logger(self, state: ProxyState) -> _ListHandler:

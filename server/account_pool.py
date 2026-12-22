@@ -1,0 +1,1226 @@
+"""多账号池：账号管理、每日签到、每账号 Bridge 限额（每日 token / 请求上限）。
+
+设计参考自 WorkBuddy2API-Hub 的多账号做法，按本仓库的轻量单文件风格精简：
+
+- 账号凭证按账号分文件存放（0600），账号元数据集中在 accounts.json。
+- 首次启动自动把旧的单账号 session 导入为 default 账号，不破坏既有用法。
+- 请求路由：会话粘性（同一 conversation 优先同一账号）→ 轮询；
+  某账号被上游限频（6004/429）时冷却并自动换下一个账号；冷却期只是
+  优先避开，若所有账号都在冷却仍会尝试（不做保守拦截）。
+- 每账号可设「每日 Token 上限」「每日请求上限」（0 = 不限），达到上限后
+  该账号不再被选中；所有账号都达上限才拒绝请求。
+- 每日签到：国内版 / 海外版共用 `/v2/billing/meter/daily-checkin`，
+  后台调度线程在配置的整点（默认 09:00 / 21:00）自动为未签到账号签到，
+  控制台也可手动单号 / 全部签到。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+import httpx
+
+# ============================================================================
+# 区域配置
+# ============================================================================
+
+REALM_CONFIGS: dict[str, dict[str, str]] = {
+    "cn": {
+        "label": "国内版 CodeBuddy",
+        "short": "CN",
+        "endpoint": "https://copilot.tencent.com",
+        "platform": "VSCode",
+        "billing_base": "https://www.codebuddy.cn",
+        "domain": "www.codebuddy.cn",
+        "origin": "https://www.codebuddy.cn",
+        "desktop_version": "5.13.1",
+        "accept_language": "zh-CN",
+        "client_product": "WorkBuddy",
+        "checkin_ua": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 "
+            "Electron/37.10.3 Safari/537.36"
+        ),
+    },
+    "globe": {
+        "label": "海外版 WorkBuddy AI",
+        "short": "Globe",
+        "endpoint": "https://www.workbuddy.ai",
+        "platform": "workbuddy-ai",
+        "billing_base": "https://www.workbuddy.ai",
+        "domain": "www.workbuddy.ai",
+        "origin": "https://www.workbuddy.ai",
+        "desktop_version": "5.12.5",
+        "accept_language": "en-US",
+        "client_product": "workbuddy-ai",
+        "checkin_ua": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 "
+            "Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+        ),
+    },
+}
+
+CHECKIN_PATH = "/v2/billing/meter/daily-checkin"
+CHECKIN_STATUS_PATH = "/v2/billing/meter/checkin-activity-status"
+
+_RESET_RE = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}:\d{2}")
+
+
+def detect_realm(endpoint: str | None, platform: str | None) -> str:
+    ep = (endpoint or "").lower()
+    pf = (platform or "").lower()
+    if pf == "workbuddy-ai" or "workbuddy.ai" in ep or "codebuddy.ai" in ep:
+        return "globe"
+    return "cn"
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _atomic_write_json(path: pathlib.Path, payload: Any, *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _jwt_claims(token: Any) -> dict[str, Any]:
+    if not isinstance(token, str) or token.count(".") != 2:
+        return {}
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _token_exp_ms(client: Any) -> int:
+    """兼容两种客户端：优先用它们自带的 JWT 解析，否则自己解。"""
+    auth = ((getattr(client, "session", None) or {}).get("auth") or {}) if client else {}
+    token = auth.get("accessToken")
+    fn = getattr(client, "_token_exp_ms", None)
+    if callable(fn):
+        try:
+            ms = int(fn(token) or 0)
+            if ms:
+                return ms
+        except Exception:
+            pass
+    claims = _jwt_claims(token)
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)):
+        return int(exp * 1000)
+    try:
+        return int(auth.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_reset_at(text: str | None, now: float | None = None) -> float | None:
+    """从上游限频文案里解析重置时间（按 UTC+8 解释）。解析不出返回 None。"""
+    if not text:
+        return None
+    m = _RESET_RE.search(str(text))
+    if not m:
+        return None
+    try:
+        dt = datetime.strptime(m.group(0).replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    epoch = dt.replace(tzinfo=timezone(timedelta(hours=8))).timestamp()
+    if now is None:
+        now = time.time()
+    return epoch if epoch > now else None
+
+
+def is_rate_limit_error(text: str | None) -> bool:
+    t = (text or "").lower()
+    return any(k in t for k in (
+        "6004", "429", "frequency limit", "rate limit", "too many requests",
+        "usage exceeds", "限频", "频率", "请求过于频繁", "稍后重试",
+    ))
+
+
+def classify_checkin(code: Any, msg: Any) -> str:
+    """把签到回执归类为 checked / already / pending / failed。
+
+    参考 WorkBuddy2API-Hub 的判定顺序：pending → failed → already → checked。
+    - 「请求处理中 / 请勿重复操作」明确未签成（pending），不能写已签到。
+    - 「签到失败」优先于「已签到」（如「签到失败，已签到天数不足 7 天」）。
+    - code=0 + 「今天已签到」是 already 而不是本次成功。
+    """
+    text = str(msg or "")
+    if any(k in text for k in ("请求处理中", "请勿重复操作", "稍后重试", "processing")):
+        return "pending"
+    if "失败" in text or "failed" in text.lower():
+        return "failed"
+    if any(k in text for k in ("已签到", "already")):
+        return "already"
+    try:
+        if int(code) == 0:
+            return "checked"
+    except (TypeError, ValueError):
+        pass
+    return "failed"
+
+
+# ============================================================================
+# 账号
+# ============================================================================
+
+class Account:
+    """单个账号的元数据 + 运行时状态。凭证本身在独立的 session 文件里。"""
+
+    def __init__(self, data: dict[str, Any] | None = None):
+        data = data or {}
+        self.id = str(data.get("id") or uuid.uuid4().hex[:10])
+        self.label = str(data.get("label") or "")
+        self.session_file = str(data.get("session_file") or "")
+        self.enabled = bool(data.get("enabled", True))
+        try:
+            self.daily_token_limit = max(0, int(data.get("daily_token_limit") or 0))
+        except (TypeError, ValueError):
+            self.daily_token_limit = 0
+        try:
+            self.daily_request_limit = max(0, int(data.get("daily_request_limit") or 0))
+        except (TypeError, ValueError):
+            self.daily_request_limit = 0
+        self.created_at = str(data.get("created_at") or _now_iso())
+        self.last_checkin = data.get("last_checkin") or None
+        self.last_checkin_result = data.get("last_checkin_result") or None
+        self.last_checkin_detail = data.get("last_checkin_detail") or None
+        self.usage_date = data.get("usage_date") or None
+        try:
+            self.usage_tokens_today = int(data.get("usage_tokens_today") or 0)
+        except (TypeError, ValueError):
+            self.usage_tokens_today = 0
+        try:
+            self.usage_requests_today = int(data.get("usage_requests_today") or 0)
+        except (TypeError, ValueError):
+            self.usage_requests_today = 0
+        self.last_error = data.get("last_error") or None
+        self.last_error_at = data.get("last_error_at") or None
+        # 运行时（不落盘）
+        self.cooldown_until = 0.0
+        self.last_used_at = 0.0
+        self.client: Any = None
+        self.load_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "session_file": self.session_file,
+            "enabled": self.enabled,
+            "daily_token_limit": self.daily_token_limit,
+            "daily_request_limit": self.daily_request_limit,
+            "created_at": self.created_at,
+            "last_checkin": self.last_checkin,
+            "last_checkin_result": self.last_checkin_result,
+            "last_checkin_detail": self.last_checkin_detail,
+            "usage_date": self.usage_date,
+            "usage_tokens_today": self.usage_tokens_today,
+            "usage_requests_today": self.usage_requests_today,
+            "last_error": self.last_error,
+            "last_error_at": self.last_error_at,
+        }
+
+
+class AccountPoolError(RuntimeError):
+    def __init__(self, message: str, *, status_code: int = 429,
+                 error_type: str = "account_limit", extra: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_type = error_type
+        self.extra = extra or {}
+
+
+# ============================================================================
+# 账号池
+# ============================================================================
+
+class AccountPool:
+    def __init__(
+        self,
+        *,
+        path: pathlib.Path | None = None,
+        realm: str = "cn",
+        client_factory: Callable[[str], Any] | None = None,
+        persist: bool = True,
+        device_token: str | None = None,
+    ):
+        self.path = pathlib.Path(path) if path else None
+        self.sessions_dir = (self.path.parent / "sessions") if self.path else None
+        self.realm = realm if realm in REALM_CONFIGS else "cn"
+        self.cfg = REALM_CONFIGS[self.realm]
+        self.client_factory = client_factory
+        self.persist = persist
+        self.device_token = device_token
+        self.accounts: list[Account] = []
+        self.settings: dict[str, Any] = {
+            "checkin_enabled": True,
+            "checkin_hours": [9, 21],
+        }
+        self._lock = threading.RLock()
+        self._checkin_lock = threading.Lock()
+        self._rr = 0
+        self._affinity: dict[str, str] = {}
+        self._pending_logins: dict[str, dict[str, Any]] = {}
+        self._auto_attempted: set[tuple[str, int, str]] = set()
+        self._scheduler_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._last_scheduler_run: str | None = None
+        self._last_scheduler_summary: list[dict[str, Any]] | None = None
+        if persist and self.path is not None:
+            self._load()
+
+    # ------------------------------------------------------------------ 构造
+
+    @classmethod
+    def ephemeral(cls, client: Any) -> "AccountPool":
+        """无盘账号池（测试 / mock 模式）：只包一个 client，不读写磁盘。"""
+        realm = detect_realm(getattr(client, "endpoint", ""), getattr(client, "platform", ""))
+        pool = cls(path=None, realm=realm, client_factory=None, persist=False)
+        acc = Account({
+            "id": "default",
+            "label": _session_label(client) or "默认账号",
+            "session_file": str(getattr(client, "session_file", "") or ""),
+            "enabled": True,
+        })
+        acc.client = client
+        pool.accounts = [acc]
+        return pool
+
+    @classmethod
+    def for_client(
+        cls,
+        client: Any,
+        *,
+        accounts_file: pathlib.Path | None = None,
+        device_token: str | None = None,
+    ) -> "AccountPool":
+        realm = detect_realm(getattr(client, "endpoint", ""), getattr(client, "platform", ""))
+        if accounts_file is None:
+            accounts_file = pathlib.Path.home() / ".workbuddy2api" / realm / "accounts.json"
+        endpoint = client.endpoint
+        platform = client.platform
+        client_cls = type(client)
+
+        def factory(session_file: str) -> Any:
+            return client_cls(endpoint=endpoint, platform=platform,
+                              session_file=pathlib.Path(session_file))
+
+        pool = cls(path=accounts_file, realm=realm, client_factory=factory,
+                   persist=True, device_token=device_token)
+        pool._attach_default_client(client)
+        return pool
+
+    def _load(self) -> None:
+        if not self.path or not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        settings = data.get("settings") if isinstance(data, dict) else None
+        if isinstance(settings, dict):
+            if "checkin_enabled" in settings:
+                self.settings["checkin_enabled"] = bool(settings.get("checkin_enabled"))
+            hours = settings.get("checkin_hours")
+            if isinstance(hours, list):
+                clean = sorted({int(h) for h in hours if isinstance(h, int) and 0 <= h <= 23})
+                if clean:
+                    self.settings["checkin_hours"] = clean
+        items = data.get("accounts") if isinstance(data, dict) else None
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            acc = Account(item)
+            acc.session_file = str(pathlib.Path(acc.session_file).expanduser()) if acc.session_file else ""
+            acc.client = self._make_client(acc)
+            self.accounts.append(acc)
+
+    def _make_client(self, acc: Account) -> Any:
+        if not self.client_factory or not acc.session_file:
+            return None
+        try:
+            return self.client_factory(acc.session_file)
+        except Exception as exc:  # session 文件损坏等：账号仍展示，请求时跳过
+            acc.load_error = f"加载 session 失败: {exc}"
+            acc.last_error = acc.load_error
+            acc.last_error_at = _now_iso()
+            return None
+
+    def _attach_default_client(self, client: Any) -> None:
+        legacy_raw = getattr(client, "session_file", None)
+        legacy = ""
+        if legacy_raw:
+            try:
+                legacy = str(pathlib.Path(legacy_raw).expanduser().resolve())
+            except OSError:
+                legacy = str(legacy_raw)
+        existing = next((a for a in self.accounts if a.session_file == legacy), None)
+        if existing is not None:
+            existing.client = client
+            existing.load_error = None
+            existing.last_error = None
+            # 旧 session 可能是唯一凭证：确保凭证路径可解析
+            existing.session_file = legacy or existing.session_file
+            return
+        session = getattr(client, "session", None) or {}
+        if (session.get("auth") or {}).get("accessToken"):
+            acc_id = "default"
+            suffix = 2
+            while any(a.id == acc_id for a in self.accounts):
+                acc_id = f"default{suffix}"
+                suffix += 1
+            acc = Account({
+                "id": acc_id,
+                "label": _session_label(client) or "默认账号",
+                "session_file": legacy,
+                "enabled": True,
+            })
+            acc.client = client
+            self.accounts.append(acc)
+            self._save()
+
+    # ------------------------------------------------------------------ 持久化
+
+    def _save(self) -> None:
+        if not self.persist or self.path is None:
+            return
+        with self._lock:
+            payload = {
+                "version": 1,
+                "realm": self.realm,
+                "settings": self.settings,
+                "accounts": [a.to_dict() for a in self.accounts],
+            }
+            try:
+                _atomic_write_json(self.path, payload, mode=0o600)
+            except OSError:
+                pass
+
+    def save_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if "checkin_enabled" in patch:
+                self.settings["checkin_enabled"] = bool(patch["checkin_enabled"])
+            if "checkin_hours" in patch:
+                raw = patch["checkin_hours"]
+                if isinstance(raw, str):
+                    raw = [x.strip() for x in raw.split(",") if x.strip()]
+                try:
+                    hours = sorted({int(h) for h in (raw or []) if 0 <= int(h) <= 23})
+                except (TypeError, ValueError):
+                    hours = []
+                if not hours:
+                    raise AccountPoolError("checkin_hours 至少需要一个 0-23 的整点", status_code=400,
+                                           error_type="invalid_request")
+                self.settings["checkin_hours"] = hours
+            self._save()
+            return dict(self.settings)
+
+    # ------------------------------------------------------------------ 账号信息
+
+    def _reset_usage(self, acc: Account) -> None:
+        today = _today()
+        if acc.usage_date != today:
+            acc.usage_date = today
+            acc.usage_tokens_today = 0
+            acc.usage_requests_today = 0
+
+    def _reset_all_usage(self) -> None:
+        for acc in self.accounts:
+            self._reset_usage(acc)
+
+    def blocked_reason(self, acc: Account) -> str | None:
+        if acc.daily_token_limit > 0 and acc.usage_tokens_today >= acc.daily_token_limit:
+            return "daily_token_limit"
+        if acc.daily_request_limit > 0 and acc.usage_requests_today >= acc.daily_request_limit:
+            return "daily_request_limit"
+        return None
+
+    def _session_info(self, acc: Account) -> dict[str, Any]:
+        client = acc.client
+        session = (getattr(client, "session", None) or {}) if client else {}
+        auth = session.get("auth") or {}
+        profile = session.get("account") or {}
+        token = auth.get("accessToken")
+        exp_ms = _token_exp_ms(client)
+        now_ms = int(time.time() * 1000)
+        return {
+            "uid": profile.get("uid") or _jwt_claims(token).get("sub") or "",
+            "nickname": profile.get("nickname") or "",
+            "domain": auth.get("domain") or "",
+            "has_access_token": bool(token),
+            "has_refresh_token": bool(auth.get("refreshToken")),
+            "token_expires_at": (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp_ms / 1000))
+                                 if exp_ms else None),
+            "token_expires_at_ms": exp_ms,
+            "token_expires_in_seconds": (max(0, int((exp_ms - now_ms) / 1000)) if exp_ms else None),
+            "token_valid": bool(token) and (not exp_ms or exp_ms > now_ms),
+        }
+
+    def public_account(self, acc: Account) -> dict[str, Any]:
+        self._reset_usage(acc)
+        info = self._session_info(acc)
+        now = time.time()
+        cooldown = max(0.0, acc.cooldown_until - now)
+        blocked = self.blocked_reason(acc)
+        session_file = acc.session_file
+        try:
+            home = str(pathlib.Path.home())
+            if session_file.startswith(home):
+                session_file = "~" + session_file[len(home):]
+        except Exception:
+            pass
+        available = bool(acc.enabled and acc.client is not None and not blocked)
+        return {
+            "id": acc.id,
+            "label": acc.label or info.get("nickname") or acc.id,
+            "realm": self.realm,
+            "enabled": acc.enabled,
+            "available": available,
+            "blocked": bool(blocked),
+            "blocked_reason": blocked,
+            "daily_token_limit": acc.daily_token_limit,
+            "daily_request_limit": acc.daily_request_limit,
+            "usage": {
+                "date": acc.usage_date,
+                "tokens_today": acc.usage_tokens_today,
+                "requests_today": acc.usage_requests_today,
+            },
+            "uid": info["uid"],
+            "nickname": info["nickname"],
+            "domain": info["domain"],
+            "has_access_token": info["has_access_token"],
+            "has_refresh_token": info["has_refresh_token"],
+            "token_valid": info["token_valid"],
+            "token_expires_at": info["token_expires_at"],
+            "token_expires_in_seconds": info["token_expires_in_seconds"],
+            "cooldown_remaining_seconds": round(cooldown, 1),
+            "in_cooldown": cooldown > 0,
+            "last_error": acc.last_error,
+            "last_error_at": acc.last_error_at,
+            "last_checkin": acc.last_checkin,
+            "last_checkin_result": acc.last_checkin_result,
+            "last_checkin_detail": acc.last_checkin_detail,
+            "checkin_checked_today": self._checked_today(acc),
+            "created_at": acc.created_at,
+            "session_file": session_file,
+        }
+
+    def public_accounts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            self._reset_all_usage()
+            return [self.public_account(a) for a in self.accounts]
+
+    @staticmethod
+    def _checked_today(acc: Account) -> bool:
+        return bool(acc.last_checkin and str(acc.last_checkin).startswith(_today()))
+
+    # ------------------------------------------------------------------ 账号增删改
+
+    def _find(self, acc_id: str) -> Account | None:
+        return next((a for a in self.accounts if a.id == acc_id), None)
+
+    def update_account(self, acc_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                raise AccountPoolError(f"账号不存在: {acc_id}", status_code=404,
+                                       error_type="not_found")
+            if "label" in patch:
+                acc.label = str(patch.get("label") or "").strip()[:80]
+            if "enabled" in patch:
+                acc.enabled = bool(patch.get("enabled"))
+            for key in ("daily_token_limit", "daily_request_limit"):
+                if key in patch:
+                    raw = patch.get(key)
+                    try:
+                        val = 0 if raw in (None, "") else int(raw)
+                    except (TypeError, ValueError):
+                        raise AccountPoolError(f"{key} 必须是非负整数", status_code=400,
+                                               error_type="invalid_request")
+                    if val < 0:
+                        raise AccountPoolError(f"{key} 必须是非负整数", status_code=400,
+                                               error_type="invalid_request")
+                    setattr(acc, key, val)
+            self._save()
+            return self.public_account(acc)
+
+    def delete_account(self, acc_id: str) -> bool:
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return False
+            self.accounts = [a for a in self.accounts if a.id != acc_id]
+            self._affinity = {k: v for k, v in self._affinity.items() if v != acc_id}
+            path = pathlib.Path(acc.session_file) if acc.session_file else None
+            try:
+                if (path and self.sessions_dir and path.exists()
+                        and str(path.resolve()).startswith(str(self.sessions_dir.resolve()))):
+                    path.unlink()
+            except OSError:
+                pass
+            self._save()
+            return True
+
+    def add_from_session(self, data: dict[str, Any], label: str | None = None) -> dict[str, Any]:
+        """从 session JSON（{auth, account} 或仅有 auth 对象）添加 / 更新账号。"""
+        if not isinstance(data, dict):
+            raise AccountPoolError("session JSON 必须是对象", status_code=400,
+                                   error_type="invalid_request")
+        if isinstance(data.get("auth"), dict):
+            session = {"auth": dict(data["auth"]), "account": dict(data.get("account") or {})}
+        elif data.get("accessToken"):
+            session = {"auth": dict(data), "account": {}}
+        else:
+            raise AccountPoolError("session JSON 缺少 auth.accessToken", status_code=400,
+                                   error_type="invalid_request")
+        auth = session["auth"]
+        token = auth.get("accessToken")
+        if not isinstance(token, str) or not token.strip():
+            raise AccountPoolError("session JSON 缺少有效的 accessToken", status_code=400,
+                                   error_type="invalid_request")
+        profile = session.get("account") or {}
+        uid = str(profile.get("uid") or _jwt_claims(token).get("sub") or "").strip()
+        nickname = str(profile.get("nickname") or "").strip()
+        with self._lock:
+            existing = None
+            if uid:
+                for acc in self.accounts:
+                    info = self._session_info(acc)
+                    if info.get("uid") == uid:
+                        existing = acc
+                        break
+            if existing is not None:
+                target = existing
+                if label:
+                    target.label = label.strip()[:80]
+                elif not target.label and nickname:
+                    target.label = nickname
+                self._write_session(target, session)
+                target.enabled = True
+                target.last_error = None
+                target.last_error_at = None
+                self._save()
+                return self.public_account(target)
+            acc_id = hashlib.sha1(f"{self.realm}:{uid or token[:40]}".encode()).hexdigest()[:8]
+            while any(a.id == acc_id for a in self.accounts):
+                acc_id = uuid.uuid4().hex[:8]
+            if self.sessions_dir is None:
+                # 无盘池（仅测试）：直接建一个内存账号
+                session_file = ""
+            else:
+                self.sessions_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(self.sessions_dir, 0o700)
+                except OSError:
+                    pass
+                session_file = str(self.sessions_dir / f"{acc_id}.json")
+            acc = Account({
+                "id": acc_id,
+                "label": (label or nickname or f"账号 {acc_id[:4]}").strip()[:80],
+                "session_file": session_file,
+                "enabled": True,
+            })
+            if self.client_factory and session_file:
+                try:
+                    acc.client = self.client_factory(session_file)
+                except Exception:
+                    acc.client = None
+            else:
+                # 无盘池需要显式传入的 client 无法克隆，这里不允许新增
+                raise AccountPoolError("当前账号池不支持添加账号（测试模式）", status_code=400,
+                                       error_type="invalid_request")
+            self.accounts.append(acc)
+            self._write_session(acc, session)
+            self._save()
+            return self.public_account(acc)
+
+    def _write_session(self, acc: Account, session: dict[str, Any]) -> None:
+        if acc.session_file:
+            _atomic_write_json(pathlib.Path(acc.session_file), session, mode=0o600)
+        if acc.client is not None:
+            try:
+                acc.client.session = session
+            except Exception:
+                pass
+            if not acc.client.session:
+                try:
+                    acc.client._save_session(session)
+                except Exception:
+                    pass
+        elif self.client_factory and acc.session_file:
+            try:
+                acc.client = self.client_factory(acc.session_file)
+            except Exception as exc:
+                acc.last_error = f"创建客户端失败: {exc}"
+                acc.last_error_at = _now_iso()
+
+    # ------------------------------------------------------------------ 登录（浏览器 OAuth）
+
+    def start_login(self, platform: str | None = None) -> dict[str, Any]:
+        if not self.client_factory or self.sessions_dir is None:
+            raise AccountPoolError("当前账号池不支持登录", status_code=400,
+                                   error_type="invalid_request")
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        pending_path = str(self.sessions_dir / f"pending-{uuid.uuid4().hex[:8]}.json")
+        client = self.client_factory(pending_path)
+        plat = platform or getattr(client, "platform", None) or self.cfg["platform"]
+        no_auth = {
+            "X-No-Authorization": "true",
+            "X-No-User-Id": "true",
+            "X-No-Enterprise-Id": "true",
+            "X-No-Department-Info": "true",
+        }
+        try:
+            state_payload = client._unwrap(client._request(
+                "POST",
+                f"/v2{client.prefix}/auth/state?platform={urllib.parse.quote(plat)}",
+                headers=no_auth,
+                body={},
+            ))
+        except Exception as exc:
+            raise AccountPoolError(f"获取登录链接失败: {exc}", status_code=502,
+                                   error_type="login_failed")
+        if not isinstance(state_payload, dict) or not state_payload.get("authUrl") \
+                or not state_payload.get("state"):
+            raise AccountPoolError(f"登录状态响应异常: {state_payload!r}", status_code=502,
+                                   error_type="login_failed")
+        state = str(state_payload["state"])
+        auth_url = str(state_payload["authUrl"])
+        info = {
+            "state": state,
+            "auth_url": auth_url,
+            "status": "pending",
+            "created": time.time(),
+            "platform": plat,
+            "message": "等待浏览器完成登录…",
+        }
+        with self._lock:
+            self._pending_logins[state] = info
+
+        def _poll() -> None:
+            deadline = time.monotonic() + 600
+            last_err = ""
+            while time.monotonic() < deadline:
+                time.sleep(1.0)
+                try:
+                    token = client._unwrap(client._request(
+                        "GET",
+                        f"/v2{client.prefix}/auth/token?state={urllib.parse.quote(state)}",
+                        headers=no_auth,
+                    ))
+                except Exception as exc:
+                    last_err = str(exc)[:200]
+                    continue
+                if not (isinstance(token, dict) and token.get("accessToken")):
+                    continue
+                try:
+                    account = client._unwrap(client._request(
+                        "GET",
+                        f"/v2{client.prefix}/login/account?state={urllib.parse.quote(state)}",
+                        headers={
+                            "X-No-User-Id": "true",
+                            "X-No-Enterprise-Id": "true",
+                            "X-No-Department-Info": "true",
+                            **client._token_headers(token),
+                        },
+                    ))
+                except Exception as exc:
+                    last_err = f"获取账号信息失败: {exc}"[:200]
+                    account = {}
+                session = {"auth": token, "account": account if isinstance(account, dict) else {}}
+                try:
+                    pub = self.add_from_session(session)
+                except Exception as exc:
+                    with self._lock:
+                        info.update(status="error", message=f"保存账号失败: {exc}")
+                    return
+                with self._lock:
+                    info.update(status="success", message="登录成功",
+                                account_id=pub["id"], uid=pub.get("uid"),
+                                nickname=pub.get("nickname"))
+                return
+            with self._lock:
+                info.update(status="error",
+                            message=f"登录超时{'：' + last_err if last_err else ''}")
+
+        threading.Thread(target=_poll, daemon=True, name="wb-account-login").start()
+        try:
+            webbrowser.open(auth_url)
+        except Exception:
+            pass
+        return {"state": state, "auth_url": auth_url, "status": "pending"}
+
+    def login_status(self, state: str) -> dict[str, Any]:
+        with self._lock:
+            info = self._pending_logins.get(str(state or ""))
+            if not info:
+                return {"status": "unknown", "message": "state 不存在或已过期"}
+            return {k: v for k, v in info.items() if k != "created"}
+
+    # ------------------------------------------------------------------ 认证 / 选择 / 限额
+
+    def _ensure_client_auth(self, acc: Account) -> None:
+        """非交互式确保 token 可用：过期则尝试 refresh，失败抛异常（不弹浏览器登录）。"""
+        client = acc.client
+        if client is None:
+            raise RuntimeError(acc.load_error or "客户端未初始化")
+        auth = ((getattr(client, "session", None) or {}).get("auth") or {})
+        token = auth.get("accessToken")
+        exp_ms = _token_exp_ms(client)
+        now_ms = int(time.time() * 1000)
+        if token and (not exp_ms or exp_ms > now_ms + 60_000):
+            return
+        if not auth.get("refreshToken"):
+            raise RuntimeError("access token 已过期且没有 refreshToken，请重新登录")
+        refresh = getattr(client, "refresh", None)
+        if not callable(refresh):
+            raise RuntimeError("access token 已过期，客户端不支持 refresh")
+        ok = refresh()
+        if not ok:
+            raise RuntimeError("refresh token 刷新失败，请重新登录")
+        # refresh 成功后会写入 session 文件并更新 client.session
+
+    def mark_error(self, acc_id: str, message: str) -> None:
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return
+            acc.last_error = str(message)[:500]
+            acc.last_error_at = _now_iso()
+            self._save()
+
+    def note_success(self, acc_id: str) -> None:
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return
+            changed = False
+            if acc.last_error:
+                acc.last_error = None
+                acc.last_error_at = None
+                changed = True
+            if acc.cooldown_until:
+                acc.cooldown_until = 0.0
+                changed = True
+            if changed:
+                self._save()
+
+    def note_rate_limit(self, acc_id: str, text: str | None) -> float:
+        """记录某账号被上游限频，冷却到上游给的 reset 时间（解析不出默认 300s）。"""
+        reset_at = parse_reset_at(text) or (time.time() + 300.0)
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return 0.0
+            acc.cooldown_until = max(acc.cooldown_until, reset_at)
+            acc.last_error = f"上游限频: {(text or '')[:300]}"
+            acc.last_error_at = _now_iso()
+            self._save()
+            return max(0.0, acc.cooldown_until - time.time())
+
+    def note_error(self, acc_id: str, text: str | None) -> None:
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return
+            acc.last_error = str(text or "")[:500]
+            acc.last_error_at = _now_iso()
+            self._save()
+
+    def record_usage(self, acc_id: str, usage: dict[str, Any] | None) -> None:
+        if not isinstance(usage, dict):
+            return
+        try:
+            tokens = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+        except (TypeError, ValueError):
+            tokens = 0
+        try:
+            tokens = tokens or int(usage.get("total_tokens") or 0)
+        except (TypeError, ValueError):
+            pass
+        if tokens <= 0:
+            return
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return
+            self._reset_usage(acc)
+            acc.usage_tokens_today += tokens
+            self._save()
+
+    def acquire(self, conv_id: str | None = None, model: str | None = None,
+                exclude_ids: set[str] | None = None) -> tuple[Account, Any]:
+        """选一个可用账号并确保其 token 可用。返回 (account, client)。
+
+        异常：AccountPoolError（无账号 / 全部达到自定义限额 / 认证全部失败）。
+        """
+        with self._lock:
+            self._reset_all_usage()
+            exclude = set(exclude_ids or ())
+            enabled = [a for a in self.accounts
+                       if a.enabled and a.id not in exclude and a.client is not None]
+            if not enabled:
+                raise AccountPoolError("没有可用账号：请先在控制台添加并启用账号",
+                                       status_code=503, error_type="no_account")
+            allowed: list[Account] = []
+            blocked: list[tuple[Account, str]] = []
+            for acc in enabled:
+                reason = self.blocked_reason(acc)
+                if reason:
+                    blocked.append((acc, reason))
+                else:
+                    allowed.append(acc)
+            if not allowed:
+                if len(blocked) == len(enabled):
+                    raise AccountPoolError(
+                        "所有账号均已达到自定义每日额度上限（Bridge Limit），"
+                        "请调整限额或等待次日重置",
+                        status_code=429, error_type="account_limit")
+                raise AccountPoolError("没有可用账号", status_code=503, error_type="no_account")
+            now = time.time()
+            fresh = [a for a in allowed if a.cooldown_until <= now]
+            cooling = sorted([a for a in allowed if a.cooldown_until > now],
+                             key=lambda a: a.cooldown_until)
+            # 有新鲜账号就只用新鲜的；全部冷却时按最早解冷却的顺序尝试（不做保守拦截）
+            order = fresh + cooling if fresh else cooling
+            # 会话粘性：优先该会话上次使用的账号
+            aff_id = self._affinity.get(conv_id) if conv_id else None
+            if aff_id:
+                aff = next((a for a in order if a.id == aff_id), None)
+                if aff is not None:
+                    order = [aff] + [a for a in order if a.id != aff_id]
+                else:
+                    # 粘性账号不在名单里：对 fresh 轮询
+                    if fresh:
+                        idx = self._rr % len(fresh)
+                        self._rr += 1
+                        order = [fresh[idx]] + [a for a in order if a.id != fresh[idx].id]
+            elif len(order) > 1 and fresh:
+                idx = self._rr % len(fresh)
+                self._rr += 1
+                picked = fresh[idx]
+                order = [picked] + [a for a in order if a.id != picked.id]
+
+        last_exc: Exception | None = None
+        for acc in order:
+            try:
+                self._ensure_client_auth(acc)
+            except Exception as exc:
+                last_exc = exc
+                self.mark_error(acc.id, f"认证失败: {exc}")
+                continue
+            with self._lock:
+                self._reset_usage(acc)
+                acc.usage_requests_today += 1
+                acc.last_used_at = time.time()
+                if conv_id:
+                    self._affinity[conv_id] = acc.id
+                    if len(self._affinity) > 512:
+                        # 简单清理最旧的键
+                        for k in list(self._affinity)[:128]:
+                            self._affinity.pop(k, None)
+                self._save()
+                return acc, acc.client
+        raise AccountPoolError(
+            f"所有账号认证失败：{last_exc or '未知错误'}（请检查登录态）",
+            status_code=401, error_type="auth_failed")
+
+    def acquire_excluding(self, exclude_ids: set[str], conv_id: str | None = None,
+                          model: str | None = None) -> tuple[Account, Any] | None:
+        try:
+            return self.acquire(conv_id=conv_id, model=model, exclude_ids=exclude_ids)
+        except AccountPoolError as exc:
+            if exc.error_type in ("no_account",):
+                return None
+            raise
+
+    # ------------------------------------------------------------------ 签到
+
+    def _checkin_headers(self, acc: Account) -> dict[str, str]:
+        client = acc.client
+        session = (getattr(client, "session", None) or {}) if client else {}
+        auth = session.get("auth") or {}
+        profile = session.get("account") or {}
+        token = str(auth.get("accessToken") or "")
+        uid = str(profile.get("uid") or _jwt_claims(token).get("sub") or "")
+        cfg = self.cfg
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            "User-Agent": cfg["checkin_ua"],
+            "Origin": cfg["origin"],
+            "Referer": cfg["origin"] + "/",
+            "Authorization": "Bearer " + token,
+            "X-User-Id": uid,
+            "X-Domain": str(auth.get("domain") or cfg["domain"]),
+            "X-CodeBuddy-Request": "1",
+            "Accept-Language": cfg["accept_language"],
+            "X-Request-ID": uuid.uuid4().hex,
+            "X-Machine-ID": hashlib.md5(f"{uid}:machine".encode()).hexdigest(),
+            "X-Session-ID": hashlib.md5(f"{uid}:session".encode()).hexdigest(),
+            "X-No-Enterprise-Id": "1",
+            "X-Product": "SaaS",
+            "X-Client-Version": cfg["desktop_version"],
+            "X-Client-Platform": "darwin",
+            "X-Client-Product": cfg["client_product"],
+        }
+        if profile.get("enterpriseId"):
+            headers["X-Enterprise-Id"] = str(profile["enterpriseId"])
+            headers["X-Tenant-Id"] = str(profile["enterpriseId"])
+        if self.realm == "cn" and self.device_token:
+            headers["X-Device-Token"] = self.device_token
+        return headers
+
+    def checkin(self, acc_id: str, trigger: str = "manual") -> dict[str, Any]:
+        with self._checkin_lock:
+            with self._lock:
+                acc = self._find(acc_id)
+            if acc is None:
+                return {"account_id": acc_id, "ok": False, "state": "failed",
+                        "error": "账号不存在"}
+            if not acc.enabled:
+                return {"account_id": acc_id, "ok": False, "state": "failed",
+                        "error": "账号已停用"}
+            try:
+                self._ensure_client_auth(acc)
+            except Exception as exc:
+                result = {"account_id": acc_id, "ok": False, "state": "failed",
+                          "error": f"认证失败: {exc}"}
+                self._record_checkin(acc, result, trigger)
+                return result
+            url = self.cfg["billing_base"].rstrip("/") + CHECKIN_PATH
+            headers = self._checkin_headers(acc)
+            result: dict[str, Any] = {"account_id": acc_id, "ok": False, "state": "failed"}
+            try:
+                with httpx.Client(timeout=httpx.Timeout(15.0, read=20.0), trust_env=False) as hc:
+                    resp = hc.post(url, headers=headers, json={})
+                text = resp.text or ""
+                try:
+                    payload = resp.json() if "json" in (resp.headers.get("content-type") or "").lower() or text.lstrip().startswith("{") else None
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    code = payload.get("code")
+                    msg = payload.get("msg") or payload.get("message") or ""
+                    state = classify_checkin(code, msg)
+                    ok = state in ("checked", "already")
+                    result.update({
+                        "ok": ok, "state": state, "code": code, "msg": msg,
+                        "data": payload.get("data"),
+                        "http_status": resp.status_code,
+                    })
+                    if not ok and not msg:
+                        result["error"] = f"HTTP {resp.status_code}"
+                else:
+                    snippet = re.sub(r"<[^>]+>", " ", text)
+                    snippet = re.sub(r"\s+", " ", snippet).strip()[:160]
+                    result.update({
+                        "ok": False, "state": "failed", "http_status": resp.status_code,
+                        "error": f"HTTP {resp.status_code}: {snippet or '非 JSON 响应'}",
+                    })
+            except Exception as exc:
+                result.update({"ok": False, "state": "failed",
+                               "error": f"{type(exc).__name__}: {exc}"[:300]})
+            self._record_checkin(acc, result, trigger)
+            return result
+
+    def _record_checkin(self, acc: Account, result: dict[str, Any], trigger: str) -> None:
+        with self._lock:
+            acc = self._find(acc.id)
+            if acc is None:
+                return
+            state = result.get("state") or "failed"
+            if state in ("checked", "already") and result.get("ok"):
+                acc.last_checkin = _now_iso()
+            acc.last_checkin_result = state
+            detail = result.get("msg") or result.get("error") or ""
+            if result.get("code") is not None:
+                detail = f"code={result.get('code')} {detail}".strip()
+            if trigger:
+                detail = f"[{trigger}] {detail}".strip()
+            acc.last_checkin_detail = detail[:400]
+            if not result.get("ok") and result.get("error"):
+                acc.last_error = f"签到失败: {result['error']}"[:500]
+                acc.last_error_at = _now_iso()
+            self._save()
+
+    def checkin_all(self, trigger: str = "manual") -> list[dict[str, Any]]:
+        with self._lock:
+            ids = [a.id for a in self.accounts if a.enabled]
+        results = []
+        for i, acc_id in enumerate(ids):
+            if i:
+                time.sleep(0.3)  # 账号间轻微错峰，避免同秒打上游
+            results.append(self.checkin(acc_id, trigger=trigger))
+        return results
+
+    def checkin_status(self) -> dict[str, Any]:
+        with self._lock:
+            self._reset_all_usage()
+            accounts = [{
+                "id": a.id,
+                "label": a.label or self._session_info(a).get("nickname") or a.id,
+                "enabled": a.enabled,
+                "last_checkin": a.last_checkin,
+                "last_checkin_result": a.last_checkin_result,
+                "last_checkin_detail": a.last_checkin_detail,
+                "checked_today": self._checked_today(a),
+            } for a in self.accounts]
+            return {
+                "enabled": bool(self.settings.get("checkin_enabled", True)),
+                "hours": list(self.settings.get("checkin_hours") or [9, 21]),
+                "scheduler_running": bool(self._scheduler_thread and self._scheduler_thread.is_alive()),
+                "last_run": self._last_scheduler_run,
+                "last_summary": self._last_scheduler_summary or [],
+                "accounts": accounts,
+            }
+
+    # ------------------------------------------------------------------ 自动签到调度
+
+    def start_scheduler(self, poll_interval: float = 30.0) -> threading.Thread | None:
+        if not self.persist:
+            return None
+        if self._scheduler_thread and self._scheduler_thread.is_alive():
+            return self._scheduler_thread
+        self._stop_event.clear()
+        t = threading.Thread(target=self._scheduler_loop, args=(poll_interval,),
+                             daemon=True, name=f"wb-checkin-{self.realm}")
+        t.start()
+        self._scheduler_thread = t
+        return t
+
+    def stop_scheduler(self) -> None:
+        self._stop_event.set()
+
+    def _scheduler_loop(self, poll_interval: float) -> None:
+        while not self._stop_event.wait(poll_interval):
+            try:
+                self._maybe_auto_checkin()
+            except Exception:
+                pass
+
+    def _maybe_auto_checkin(self) -> None:
+        if not self.settings.get("checkin_enabled", True):
+            return
+        lt = time.localtime()
+        try:
+            hours = [int(h) for h in (self.settings.get("checkin_hours") or [])]
+        except (TypeError, ValueError):
+            hours = []
+        if lt.tm_hour not in hours:
+            return
+        today = time.strftime("%Y-%m-%d", lt)
+        with self._lock:
+            pending = []
+            for acc in self.accounts:
+                if not acc.enabled or self._checked_today(acc):
+                    continue
+                key = (today, lt.tm_hour, acc.id)
+                if key in self._auto_attempted:
+                    continue
+                pending.append((acc.id, key))
+        if not pending:
+            return
+        results = []
+        for acc_id, key in pending:
+            self._auto_attempted.add(key)
+            results.append(self.checkin(acc_id, trigger="scheduler"))
+        with self._lock:
+            self._last_scheduler_run = _now_iso()
+            self._last_scheduler_summary = [
+                {
+                    "account_id": r.get("account_id"),
+                    "ok": r.get("ok"),
+                    "state": r.get("state"),
+                    "msg": r.get("msg") or r.get("error") or "",
+                    "at": _now_iso(),
+                }
+                for r in results
+            ]
+
+    # ------------------------------------------------------------------ 汇总
+
+    def overview(self) -> dict[str, Any]:
+        with self._lock:
+            self._reset_all_usage()
+            total = len(self.accounts)
+            enabled = sum(1 for a in self.accounts if a.enabled)
+            blocked = sum(1 for a in self.accounts if a.enabled and self.blocked_reason(a))
+            cooling = sum(1 for a in self.accounts
+                          if a.enabled and a.cooldown_until > time.time())
+            available = sum(1 for a in self.accounts
+                            if a.enabled and a.client is not None and not self.blocked_reason(a))
+            tokens = sum(a.usage_tokens_today for a in self.accounts)
+            requests = sum(a.usage_requests_today for a in self.accounts)
+            checked = sum(1 for a in self.accounts if self._checked_today(a))
+            return {
+                "realm": self.realm,
+                "realm_label": self.cfg["label"],
+                "realm_short": self.cfg["short"],
+                "endpoint": self.cfg["endpoint"],
+                "billing_base": self.cfg["billing_base"],
+                "accounts_total": total,
+                "accounts_enabled": enabled,
+                "accounts_available": available,
+                "accounts_blocked": blocked,
+                "accounts_cooling": cooling,
+                "usage_today": {"date": _today(), "tokens": tokens, "requests": requests},
+                "checkin": {
+                    "enabled": bool(self.settings.get("checkin_enabled", True)),
+                    "hours": list(self.settings.get("checkin_hours") or [9, 21]),
+                    "checked_today": checked,
+                    "total": total,
+                },
+            }
+
+
+def _session_label(client: Any) -> str:
+    session = getattr(client, "session", None) or {}
+    profile = session.get("account") or {}
+    return str(profile.get("nickname") or profile.get("uid") or "").strip()
