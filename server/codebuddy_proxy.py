@@ -28,6 +28,7 @@ import asyncio
 import base64
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -46,8 +47,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
+from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse, Response
 import uvicorn
 from dsml_parser import DSMLStreamBuffer, parse_all_tool_calls, remove_all_tool_call_markers
 
@@ -114,17 +114,27 @@ except ImportError:
 # 日志配置
 # ============================================================================
 
-def setup_logging(log_dir: pathlib.Path) -> logging.Logger:
-    """配置滚动日志：按天分片，保留30天。"""
+class _SafeTimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
+    """多进程/外部日志清理并发时轮转可能遇到文件消失，轮转失败不应影响请求日志。"""
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError:
+            pass
+
+
+def setup_logging(log_dir: pathlib.Path, port: int | None = None) -> logging.Logger:
+    """配置滚动日志：按天分片，保留30天；按端口分文件避免 CN/Globe 进程争抢同一文件。"""
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / "proxy.log"
+    log_file = log_dir / (f"proxy-{port}.log" if port else "proxy.log")
     
     logger = logging.getLogger("codebuddy_proxy")
     logger.setLevel(logging.INFO)
     logger.propagate = False
     logger.handlers.clear()
     
-    handler = logging.handlers.TimedRotatingFileHandler(
+    handler = _SafeTimedRotatingFileHandler(
         log_file, when='midnight', interval=1, backupCount=30, encoding='utf-8'
     )
     handler.suffix = "%Y-%m-%d"
@@ -207,9 +217,10 @@ class ProxyState:
         # conv_id → (traceid, 递增计数)：同会话复用 b3 traceid
         self._trace_ids: dict[str, tuple[str, int]] = {}
 
-    def ensure_auth(self) -> None:
+    def ensure_auth(self, *, open_browser: bool = False) -> None:
+        """非交互式确保认证；请求路径绝不主动弹出浏览器登录。"""
         if self.mock_dir is None:
-            self.client.ensure_authenticated()
+            self.client.ensure_authenticated(open_browser=open_browser)
 
     # P2 熔断器默认关闭（只保留观测 / 手动开关）。这些薄封装让请求路径
     # 统一经过 state，不必到处判断 breaker_enabled。
@@ -247,24 +258,87 @@ class ProxyState:
             ) from exc
 
     @staticmethod
-    def _conversation_fingerprint(body: dict[str, Any]) -> str:
-        """对请求 body 做轻量指纹：首个 system 消息前200字符 + model + tools 数量。"""
-        messages = body.get("messages") or []
-        system_prefix = ""
-        for msg in messages:
-            if isinstance(msg, dict) and msg.get("role") == "system":
-                content = msg.get("content", "")
-                system_prefix = (content if isinstance(content, str) else str(content))[:200]
-                break
-        tools_count = len(body.get("tools") or [])
-        raw = f"{system_prefix}|{body.get('model', '')}|{tools_count}"
-        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    def _content_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict):
+                    if isinstance(block.get("text"), str):
+                        parts.append(block["text"])
+                    elif isinstance(block.get("content"), (str, list)):
+                        parts.append(ProxyState._content_text(block["content"]))
+            return "\n".join(parts)
+        if isinstance(content, dict):
+            return str(content.get("text") or content.get("content") or "")
+        return str(content or "")
 
-    def get_conversation_id(self, body: dict[str, Any]) -> str:
-        """相同指纹复用同一 conversation_id；dict 超过 1000 条时清空防内存增长。"""
+    @staticmethod
+    def _conversation_fingerprint(body: dict[str, Any], *,
+                                 raw_body: dict[str, Any] | None = None,
+                                 session_key: str | None = None) -> str:
+        """对请求做会话指纹。
+
+        不能只用 system + model + tools 数量：Claude Code / Codex 等客户端所有
+        独立会话都有相同的 system prompt 和工具集，那样会把不同对话合并成一个
+        conv_id，导致账号粘性、previous_response_id 和 trace 跨会话串线。
+        优先使用客户端显式会话标识；否则至少纳入首条 user 消息（对话历史中的
+        第一条 user 在后续轮次保持不变），保证同一会话复用、不同会话隔离。
+        """
+        raw = raw_body if isinstance(raw_body, dict) else body
+        # 优先从客户端原始请求提取：Responses 的上下文投影可能压缩/移除早期 user 消息，
+        # 不能拿投影后的 messages 当会话指纹，否则同一会话跨轮次会变 conv_id。
+        raw_messages = raw.get("messages") if isinstance(raw, dict) else None
+        messages = raw_messages if isinstance(raw_messages, list) and raw_messages else (body.get("messages") or [])
+        system_prefix = ""
+        first_user = ""
+        if isinstance(raw, dict) and isinstance(raw.get("instructions"), str):
+            system_prefix = raw["instructions"][:200]
+        elif isinstance(raw, dict) and isinstance(raw.get("system"), str):
+            system_prefix = raw["system"][:200]
+        elif isinstance(raw, dict) and isinstance(raw.get("system"), list):
+            system_prefix = ProxyState._content_text(raw["system"])[:200]
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "system" and not system_prefix:
+                system_prefix = ProxyState._content_text(msg.get("content", ""))[:200]
+            elif role == "user" and not first_user:
+                first_user = ProxyState._content_text(msg.get("content", ""))[:1000]
+                break
+        # Responses 原始请求字段叫 input（字符串或 message item 列表）
+        if not first_user and isinstance(raw, dict) and "input" in raw:
+            input_val = raw.get("input")
+            if isinstance(input_val, str):
+                first_user = input_val[:1000]
+            elif isinstance(input_val, list):
+                for item in input_val:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("role") == "user" or item.get("type") == "message":
+                        if item.get("role") in (None, "user"):
+                            txt = ProxyState._content_text(item.get("content", ""))
+                            if txt:
+                                first_user = txt[:1000]
+                                break
+        tools_count = len(body.get("tools") or raw.get("tools") or [])
+        model = str(body.get("model") or raw.get("model") or "")
+        session_key = (session_key or "").strip()[:200]
+        seed = f"session:{session_key}|" if session_key else ""
+        raw_str = f"{seed}{system_prefix}|{model}|{tools_count}|{first_user}"
+        return hashlib.sha1(raw_str.encode("utf-8")).hexdigest()
+
+    def get_conversation_id(self, body: dict[str, Any], *,
+                            raw_body: dict[str, Any] | None = None,
+                            session_key: str | None = None) -> str:
+        """相同会话指纹复用同一 conversation_id；dict 超过 1000 条时清空防内存增长。"""
         if len(self._conversations) > 1000:
             self._conversations.clear()
-        key = self._conversation_fingerprint(body)
+        key = self._conversation_fingerprint(body, raw_body=raw_body, session_key=session_key)
         conv_id = self._conversations.get(key)
         if not conv_id:
             conv_id = uuid.uuid4().hex
@@ -312,7 +386,7 @@ class ProxyState:
         credits = sum(e[2] for e in self._usage_events)
         return tokens, credits
 
-    def _burn_threshold(self) -> float:
+    def _burn_threshold(self, has_credits: bool | None = None) -> float:
         """消耗速率告警阈值。
 
         必须与 window 里的单位一致：
@@ -324,7 +398,9 @@ class ProxyState:
         而 500 是 token 数，一次真实请求（大上下文 + 代码）就上万 token，
         结果一两个请求就报 credit_burn_warning，用户误以为网关"过于保守"。
         """
-        if self._credits_total_remain is not None and self._burn_has_credits:
+        if has_credits is None:
+            has_credits = self._burn_has_credits
+        if self._credits_total_remain is not None and has_credits:
             return max(0.0, self._credits_total_remain) * self.credit_burn_threshold
         return float(BURN_FALLBACK_TOKENS)
 
@@ -352,7 +428,10 @@ class ProxyState:
         if credits > 0:
             self._burn_has_credits = True
         window_tokens, window_credits = self._prune_usage(now)
-        threshold = self._burn_threshold()
+        # 只在当前窗口内确实存在非零 credit 事件时才用 credits 单位，
+        # 窗口滚出后自动退回 tokens，不能永久卡在 credits 口径。
+        self._burn_has_credits = any(e[2] > 0 for e in self._usage_events)
+        threshold = self._burn_threshold(self._burn_has_credits)
         window = window_credits if (
             self._credits_total_remain is not None and self._burn_has_credits
         ) else window_tokens
@@ -371,7 +450,6 @@ class ProxyState:
                 )
         else:
             self._burn_warned = False
-        self._burn_has_credits = False  # 窗口内是否出现过非零 credit 数据
 
     def burn_window(self) -> tuple[float, float]:
         """当前 10 分钟滑动窗口内的 (tokens, credits)。"""
@@ -410,14 +488,106 @@ class ProxyState:
 # ============================================================================
 
 app = FastAPI(title="CodeBuddy Proxy (FastAPI)", version="2.0")
-# Web Console 跑在 8787，同时需要访问 8788（另一个 realm）的 /api/* 做双域聚合。
-# 只放行本机回环来源，不对外暴露。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
-    allow_methods=["*"],
-    allow_headers=["*"],
+
+# ---------------------------------------------------------------------------
+# 本机安全配置（CORS / Host / CSRF / 可选 API Key）
+# 默认只服务回环地址，并且只允许控制台自身的精确来源（8787/8788），
+# 避免任意 localhost 端口的网页读取账号列表或触发签到/删除/消费积分。
+# 可通过环境变量 CODEBUDDY_ALLOWED_ORIGINS / CODEBUDDY_ALLOWED_HOSTS
+# 追加自定义部署来源；非回环监听必须配置 CODEBUDDY_API_KEY。
+# ---------------------------------------------------------------------------
+DEFAULT_ALLOWED_ORIGINS = (
+    "http://127.0.0.1:8787", "http://localhost:8787", "http://[::1]:8787",
+    "http://127.0.0.1:8788", "http://localhost:8788", "http://[::1]:8788",
 )
+ALLOWED_ORIGINS: set[str] = set(DEFAULT_ALLOWED_ORIGINS)
+ALLOWED_HOSTS: set[str] = {"127.0.0.1", "localhost", "::1", "testserver", "testclient"}
+PROXY_API_KEY: str | None = None
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def configure_security(host: str = "127.0.0.1", api_key: str | None = None) -> None:
+    """由 main() / 测试在启动时配置安全参数。"""
+    global ALLOWED_ORIGINS, ALLOWED_HOSTS, PROXY_API_KEY
+    origins = set(DEFAULT_ALLOWED_ORIGINS)
+    extra_origins = os.getenv("CODEBUDDY_ALLOWED_ORIGINS", "").strip()
+    if extra_origins:
+        origins.update(o.strip().rstrip("/") for o in extra_origins.split(",") if o.strip())
+    ALLOWED_ORIGINS = origins
+    hosts = {"127.0.0.1", "localhost", "::1", "testserver", "testclient"}
+    extra_hosts = os.getenv("CODEBUDDY_ALLOWED_HOSTS", "").strip()
+    if extra_hosts:
+        hosts.update(h.strip().lower() for h in extra_hosts.split(",") if h.strip())
+    if host and host not in ("0.0.0.0", "::"):
+        hosts.add(host.lower())
+    ALLOWED_HOSTS = hosts
+    PROXY_API_KEY = (api_key or os.getenv("CODEBUDDY_API_KEY") or "").strip() or None
+
+
+def _host_without_port(value: str) -> str:
+    value = (value or "").strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        return value[1:end] if end > 0 else value
+    if value.count(":") == 1:
+        return value.split(":", 1)[0]
+    return value
+
+
+def _is_loopback_client(host: str | None) -> bool:
+    return (host or "").lower() in LOOPBACK_HOSTS
+
+
+@app.middleware("http")
+async def security_guard(request: Request, call_next):
+    origin = request.headers.get("origin")
+    host = _host_without_port(request.headers.get("host", ""))
+    if host not in ALLOWED_HOSTS:
+        return JSONResponse(status_code=403, content={"error": {"message": "Host 不被允许", "type": "forbidden"}})
+
+    # 跨源请求：仅放行精确的控制台来源；非白名单 Origin 在预检和实际请求都拒绝，
+    # 同时阻止外部网页用 text/plain 简单 POST 绕过 CORS 做 CSRF。
+    if origin and origin.rstrip("/") not in ALLOWED_ORIGINS:
+        return JSONResponse(status_code=403, content={"error": {"message": "Origin 不被允许", "type": "forbidden"}})
+    allowed_origin = origin.rstrip("/") if origin else None
+
+    if request.method == "OPTIONS" and origin:
+        return Response(status_code=204, headers={
+            "Access-Control-Allow-Origin": allowed_origin,
+            "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key",
+            "Access-Control-Max-Age": "600",
+            "Vary": "Origin",
+        })
+
+    path = request.url.path
+    is_api = path.startswith("/api/")
+    is_v1 = path.startswith("/v1/") or path == "/health"
+    if is_api and request.method in ("POST", "PUT", "PATCH"):
+        length = request.headers.get("content-length", "0").strip()
+        if length not in ("", "0"):
+            ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return JSONResponse(status_code=415, content={
+                    "error": {"message": "内容类型必须为 application/json", "type": "unsupported_media_type"}})
+
+    if PROXY_API_KEY:
+        needs_key = is_v1 or (is_api and not _is_loopback_client(request.client.host if request.client else None))
+        if needs_key:
+            provided = request.headers.get("x-api-key", "").strip()
+            auth = request.headers.get("authorization", "").strip()
+            if not provided and auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+            if not hmac.compare_digest(provided, PROXY_API_KEY):
+                return JSONResponse(status_code=401, content={
+                    "error": {"message": "API Key 无效或缺失", "type": "unauthorized"}})
+
+    response = await call_next(request)
+    if allowed_origin:
+        response.headers["Access-Control-Allow-Origin"] = allowed_origin
+        existing_vary = response.headers.get("Vary")
+        response.headers["Vary"] = f"{existing_vary}, Origin" if existing_vary else "Origin"
+    return response
 
 # 全局状态（在 main() 中初始化）
 proxy_state: ProxyState | None = None
@@ -1210,20 +1380,53 @@ def _normalize_model_id(model: Any) -> Any:
     return cleaned or model
 
 
-async def _fetch_cloud_models(state: ProxyState) -> list[dict[str, Any]] | None:
+async def _ensure_available_client(state: ProxyState) -> Any | None:
+    """非交互式准备一个可用账号的 client。
+
+    优先使用多账号池中第一个启用账号；失败再尝试 legacy state.client，
+    但一律 open_browser=False，避免 /v1/models、/v1/credits 在请求路径里
+    阻塞 300 秒等待浏览器登录。全部失败返回 None，由调用方决定回退或报错。
+    """
+    if state.mock_dir is not None:
+        return state.client
+    pool = getattr(state, "pool", None)
+    if pool is not None:
+        lock = getattr(pool, "_lock", None)
+        if lock is not None:
+            with lock:
+                candidates = [a for a in pool.accounts if a.enabled and a.client is not None]
+        else:
+            candidates = [a for a in pool.accounts if a.enabled and a.client is not None]
+        for acc in candidates:
+            try:
+                await asyncio.to_thread(pool._ensure_client_auth, acc)
+                return acc.client
+            except Exception as exc:
+                diagnostic("account_auth_failed", account_id=acc.id, error=str(exc)[:200])
+                continue
+    try:
+        await asyncio.to_thread(state.client.ensure_authenticated, open_browser=False)
+        return state.client
+    except Exception as exc:
+        diagnostic("ensure_auth_failed", error=str(exc)[:200])
+        return None
+
+
+async def _fetch_cloud_models(state: ProxyState, auth_client: Any | None = None) -> list[dict[str, Any]] | None:
     """从上游 /v3/config 拉取云端模型列表；失败返回 None（调用方回退到硬编码列表）。
 
     海外端点必须带官方 UA，否则服务端以 400
     "check ua, get coding copilot version error" 拒绝（2026-10-09 实测）。
     """
-    url = state.client.endpoint.rstrip("/") + "/v3/config"
+    auth_client = auth_client or state.client
+    url = auth_client.endpoint.rstrip("/") + "/v3/config"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, read=30.0), trust_env=False) as client:
             resp = await client.get(
                 url,
                 params={"repos": ""},
                 headers={
-                    **state.client.auth_headers(),
+                    **auth_client.auth_headers(),
                     "User-Agent": INTL_CLIENT_UA,
                     "Accept": "application/json",
                 },
@@ -1284,14 +1487,15 @@ async def list_models(refresh: int = 0):
     """
     state = get_state()
     log_client_request("GET", "/v1/models", None)
-    state.ensure_auth()
+    active_client = await _ensure_available_client(state)
+    model_client = active_client or state.client
     
-    endpoint = state.client.endpoint.lower()
+    endpoint = model_client.endpoint.lower()
     overseas = (
         "workbuddy" in endpoint
         or "codebuddy.ai" in endpoint
         or "workbuddy.ai" in endpoint
-        or state.client.platform.lower() == "workbuddy-ai"
+        or model_client.platform.lower() == "workbuddy-ai"
     )
     
     if overseas:
@@ -1356,8 +1560,10 @@ async def list_models(refresh: int = 0):
         live: list[dict[str, Any]] | None = None
         if not refresh and cached and (now - cached["fetched_at"]) < 600:
             live = cached["models"]
+        elif active_client is None:
+            live = cached["models"] if cached else None
         else:
-            live = await _fetch_cloud_models(state)
+            live = await _fetch_cloud_models(state, active_client)
             if live:
                 state._cloud_models_cache = {"fetched_at": now, "models": live}
             elif cached:
@@ -1533,14 +1739,29 @@ async def _fetch_credits(state: ProxyState) -> dict[str, Any]:
     fetched_at = int(time.time())
     pool = getattr(state, "pool", None)
     # 多账号模式下，state.client 可能只是旧的默认 session（重新登录后已失效）；
-    # 优先取号池里第一个启用的账号的 client。
-    auth_client = state.client
+    # 优先取号池里第一个启用的账号，并先非交互式刷新/校验该账号 token。
+    auth_acc = None
     if pool is not None:
         for acc in (getattr(pool, "accounts", None) or []):
             c = getattr(acc, "client", None)
             if c is not None and getattr(acc, "enabled", True):
-                auth_client = c
+                auth_acc = acc
                 break
+    if auth_acc is not None:
+        try:
+            await asyncio.to_thread(pool._ensure_client_auth, auth_acc)
+            auth_client = auth_acc.client
+        except Exception as exc:
+            return {"available": False, "status": "unavailable",
+                    "error": f"auth_failed: {exc}"[:200], "fetched_at": fetched_at}
+    else:
+        try:
+            if state.mock_dir is None:
+                await asyncio.to_thread(state.client.ensure_authenticated, open_browser=False)
+            auth_client = state.client
+        except Exception as exc:
+            return {"available": False, "status": "unavailable",
+                    "error": f"auth_failed: {exc}"[:200], "fetched_at": fetched_at}
     realm = getattr(pool, "realm", None)
     endpoint = str(getattr(auth_client, "endpoint", "") or "")
     platform = str(getattr(auth_client, "platform", "") or "")
@@ -1582,7 +1803,6 @@ async def _fetch_credits(state: ProxyState) -> dict[str, Any]:
 async def get_credits(refresh: int = 0):
     """额度查询：结果缓存 60 秒（避免频繁打计费接口触发风控），?refresh=1 强制刷新。"""
     state = get_state()
-    state.ensure_auth()
 
     now = time.time()
     cached = state._credits_cache
@@ -1633,15 +1853,38 @@ async def get_credits(refresh: int = 0):
 # 端点：/v1/chat/completions
 # ============================================================================
 
+def _request_session_key(request: Request) -> str | None:
+    """客户端显式会话标识（仅使用会话级 header，不把用户级 user_id 当会话）。"""
+    for key in ("x-session-id", "session_id", "x-conversation-id",
+                "x-client-session-id", "x-claude-code-session-id"):
+        value = (request.headers.get(key) or "").strip()
+        if value:
+            return value[:200]
+    return None
+
+
+async def _read_json_object(request: Request) -> dict[str, Any]:
+    """读取 JSON 对象请求体，非法 JSON / 非对象统一返回 400 而不是 500。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={
+            "error": {"message": "请求体必须是合法 JSON", "type": "invalid_request"}})
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail={
+            "error": {"message": "请求体必须是 JSON 对象", "type": "invalid_request"}})
+    return payload
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     state = get_state()
-    body = await request.json()
+    body = await _read_json_object(request)
     
     log_client_request("POST", "/v1/chat/completions", body)
     diagnostic("request", protocol="openai", **body_summary(body))
     
-    return await forward_chat(body, "openai")
+    return await forward_chat(body, "openai", session_key=_request_session_key(request))
 
 
 # ============================================================================
@@ -1651,7 +1894,7 @@ async def chat_completions(request: Request):
 @app.post("/v1/responses")
 async def create_response(request: Request):
     state = get_state()
-    body = await request.json()
+    body = await _read_json_object(request)
 
     # 调试：CODEBUDDY_DUMP_REQ=1 时把客户端原始请求体落盘，用于定位
     # "Codex 走 responses 必失败 / 手动复现却成功" 这类请求体差异问题。
@@ -1676,7 +1919,7 @@ async def create_response(request: Request):
     
     diagnostic("request", protocol="responses", **body_summary(chat_body))
     
-    return await forward_chat(chat_body, "responses", original=body)
+    return await forward_chat(chat_body, "responses", original=body, session_key=_request_session_key(request))
 
 
 # ============================================================================
@@ -1686,7 +1929,7 @@ async def create_response(request: Request):
 @app.post("/v1/messages")
 async def create_message(request: Request):
     state = get_state()
-    body = await request.json()
+    body = await _read_json_object(request)
     
     log_client_request("POST", "/v1/messages", body)
     
@@ -1694,7 +1937,7 @@ async def create_message(request: Request):
     chat_body = anthropic_to_chat(body)
     diagnostic("request", protocol="anthropic", **body_summary(chat_body))
     
-    return await forward_chat(chat_body, "anthropic", original=body)
+    return await forward_chat(chat_body, "anthropic", original=body, session_key=_request_session_key(request))
 
 
 # ============================================================================
@@ -1786,7 +2029,8 @@ def _build_upstream_headers(
 async def forward_chat(
     body: dict[str, Any],
     protocol: str,
-    original: dict[str, Any] | None = None
+    original: dict[str, Any] | None = None,
+    session_key: str | None = None,
 ) -> StreamingResponse | JSONResponse:
     """转发 chat 请求到 CodeBuddy 上游，支持流式和非流式（多账号池调度）。"""
     state = get_state()
@@ -1805,13 +2049,13 @@ async def forward_chat(
             diagnostic("model_id_normalized", protocol=protocol,
                        from_model=raw_model, to_model=normalized)
             upstream_body["model"] = normalized
-    conv_id = state.get_conversation_id(upstream_body)
+    conv_id = state.get_conversation_id(upstream_body, raw_body=source, session_key=session_key)
     
     diagnostic("upstream_request", protocol=protocol, conv_id=conv_id, **body_summary(body))
     
     # 多账号池：按会话粘性 + 轮询选账号，自动跳过停用 / 冷却 / 超过自定义限额的账号
     model = upstream_body.get("model", "") or ""
-    account, client = state.acquire_account(conv_id, model)
+    account, client = await asyncio.to_thread(state.acquire_account, conv_id, model)
     
     # P2 熔断（默认关闭）：开启时冷却期内快速失败，不打上游
     tripped, remaining = state.breaker_check(client.endpoint, model)
@@ -1889,7 +2133,9 @@ async def forward_chat(
         # 流式：直接转发（账号已在入口选定；限频/失败会在该账号上标记冷却）
         return StreamingResponse(
             stream_upstream(url, headers, upstream_body, protocol, original,
-                            client=client, account=account),
+                            client=client, account=account,
+                            failover={"state": state, "conv_id": conv_id,
+                                      "tried_accounts": {account.id}}),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "close"}
         )
@@ -1906,7 +2152,8 @@ async def forward_chat(
             except HTTPException as exc:
                 msg = _http_exception_message(exc)
                 if is_rate_limit_error(msg) and len(tried_accounts) < max(1, len(state.pool.accounts)):
-                    nxt = state.pool.acquire_excluding(tried_accounts, conv_id=conv_id, model=model)
+                    nxt = await asyncio.to_thread(
+                        state.pool.acquire_excluding, tried_accounts, conv_id=conv_id, model=model)
                     if nxt is not None:
                         account, client = nxt
                         tried_accounts.add(account.id)
@@ -1969,6 +2216,7 @@ async def stream_upstream(
     original: dict[str, Any] | None,
     client: Any = None,
     account: Any = None,
+    failover: dict[str, Any] | None = None,
 ):
     """异步流式转发上游响应到客户端。
     
@@ -2018,72 +2266,118 @@ async def stream_upstream(
         # 使用合理的超时配置：连接超时30s，读取超时300s
         timeout_config = httpx.Timeout(30.0, read=300.0)
         payload, extra_headers = _prepare_upstream_payload(body)
-        request_headers = {**headers, **extra_headers}
         async with httpx.AsyncClient(timeout=timeout_config, trust_env=False) as http_client:
-            upstream_request = _strip_http_framework_noise(
-                http_client.build_request("POST", url, headers=request_headers, content=payload),
-                client.platform,
-            )
-            # httpx 的 send() 是协程：await 后手动 aclose（stream=True 必须关，
-            # 否则连接与 SSE 缓冲区不会释放）。不能用 async with 包 send()。
-            resp = await http_client.send(upstream_request, stream=True)
-            try:
-                if resp.status_code != 200:
-                    error_body = await resp.aread()
-                    error_text = error_body.decode("utf-8", "replace")
-                    endpoint = client.endpoint
-                    model = body.get("model", "")
-                    retry_after: int | None = None
-                    if resp.status_code == 429 or is_rate_limit_error(error_text):
-                        # 上游限频不一定用 429：6004 有时夹在 400/403 响应里。
-                        # 只要识别出限频文案就冷却该账号（多账号池会换号）。
-                        reset_at = UpstreamCircuitBreaker.parse_reset_at(error_text)
-                        state.breaker_trip(endpoint, model, reset_at, reason="upstream rate limit")
-                        if account is not None:
-                            state.pool.note_rate_limit(account.id, error_text)
-                        if reset_at is None:
-                            reset_at = time.time() + 300.0
-                        retry_after = max(1, math.ceil(reset_at - time.time()))
-                    elif resp.status_code >= 500:
-                        if account is not None:
-                            state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
-                        state.breaker_note_5xx(endpoint, model)
-                    elif account is not None:
+            # 流式请求在返回首字节之前也可以做多账号 failover：
+            # 首包前遇到 429/限频/5xx 时，在当前账号上标记并将请求重放到下一个账号，
+            # 避免流式客户端因为恰好命中冷却账号而直接失败。
+            while True:
+                request_headers = {**headers, **extra_headers}
+                upstream_request = _strip_http_framework_noise(
+                    http_client.build_request("POST", url, headers=request_headers, content=payload),
+                    client.platform,
+                )
+                # httpx 的 send() 是协程：await 后手动 aclose（stream=True 必须关，
+                # 否则连接与 SSE 缓冲区不会释放）。不能用 async with 包 send()。
+                resp = await http_client.send(upstream_request, stream=True)
+                if resp.status_code == 200:
+                    break
+
+                error_body = await resp.aread()
+                error_text = error_body.decode("utf-8", "replace")
+                endpoint = client.endpoint
+                model = body.get("model", "")
+                retry_after: int | None = None
+                rate_limited = resp.status_code == 429 or is_rate_limit_error(error_text)
+                if rate_limited:
+                    # 上游限频不一定用 429：6004 有时夹在 400/403 响应里。
+                    # 只要识别出限频文案就冷却该账号（多账号池会换号）。
+                    reset_at = UpstreamCircuitBreaker.parse_reset_at(error_text)
+                    state.breaker_trip(endpoint, model, reset_at, reason="upstream rate limit")
+                    if account is not None:
+                        state.pool.note_rate_limit(account.id, error_text)
+                    if reset_at is None:
+                        reset_at = time.time() + 300.0
+                    retry_after = max(1, math.ceil(reset_at - time.time()))
+                elif resp.status_code >= 500:
+                    if account is not None:
                         state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
-                    
-                    diagnostic("upstream_error", protocol=protocol,
-                        status=resp.status_code,
-                        detail=error_text[:500])
-                    
-                    # 返回结构化错误（包含详细信息）
-                    if protocol == "anthropic":
-                        # Anthropic error format
-                        error_event = {
-                            "type": "error",
-                            "error": {
-                                "type": "api_error",
-                                "message": f"Upstream API error (HTTP {resp.status_code}): {error_text[:200]}"
-                            }
+                    state.breaker_note_5xx(endpoint, model)
+                elif account is not None:
+                    state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
+
+                diagnostic("upstream_error", protocol=protocol,
+                    status=resp.status_code,
+                    detail=error_text[:500])
+
+                # 首包前可重试错误：换下一个账号再试
+                if failover is not None and (rate_limited or resp.status_code >= 500):
+                    f_state = failover.get("state") or state
+                    tried = failover.get("tried_accounts")
+                    f_pool = getattr(f_state, "pool", None)
+                    can_retry = tried is not None and f_pool is not None
+                    if can_retry:
+                        with f_pool._lock:
+                            enabled_count = sum(1 for a in f_pool.accounts if a.enabled)
+                        can_retry = len(tried) < max(1, enabled_count)
+                    if can_retry:
+                        try:
+                            nxt = await asyncio.to_thread(
+                                f_pool.acquire_excluding, tried,
+                                conv_id=failover.get("conv_id"), model=model)
+                        except Exception as exc:
+                            diagnostic("account_failover_error", protocol=protocol, error=str(exc)[:200])
+                            nxt = None
+                        if nxt is not None:
+                            await resp.aclose()
+                            account, client = nxt
+                            tried.add(account.id)
+                            url, headers = _build_upstream_headers(
+                                f_state, client, body, failover.get("conv_id") or "")
+                            diagnostic("account_failover_retry", protocol=protocol,
+                                       account_id=account.id, model=model)
+                            continue
+
+                # 没有可用备用账号：按协议返回结构化错误
+                error_message = f"Upstream API error (HTTP {resp.status_code}): {error_text[:200]}"
+                if protocol == "responses":
+                    error_event = {
+                        "type": "error",
+                        "error": {
+                            "type": "server_error",
+                            "message": error_message,
+                            "code": resp.status_code,
+                            "details": error_text[:500],
+                        },
+                    }
+                    if retry_after is not None:
+                        error_event["error"]["retry_after"] = retry_after
+                    yield f"event: error\ndata: {json.dumps(error_event, ensure_ascii=False)}\n\n".encode()
+                elif protocol == "anthropic":
+                    error_event = {
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": error_message,
+                        },
+                    }
+                    if retry_after is not None:
+                        error_event["error"]["retry_after"] = retry_after
+                    yield f"event: error\ndata: {json.dumps(error_event, ensure_ascii=False)}\n\n".encode()
+                else:
+                    error_chunk = {
+                        "error": {
+                            "message": f"Upstream API error (HTTP {resp.status_code})",
+                            "type": "upstream_error",
+                            "code": resp.status_code,
+                            "details": error_text[:500],
                         }
-                        if retry_after is not None:
-                            error_event["error"]["retry_after"] = retry_after
-                        yield f"event: error\ndata: {json.dumps(error_event, ensure_ascii=False)}\n\n".encode()
-                    else:
-                        # OpenAI error format
-                        error_chunk = {
-                            "error": {
-                                "message": f"Upstream API error (HTTP {resp.status_code})",
-                                "type": "upstream_error",
-                                "code": resp.status_code,
-                                "details": error_text[:500]
-                            }
-                        }
-                        if retry_after is not None:
-                            error_chunk["error"]["retry_after"] = retry_after
-                        yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n".encode()
-                    
-                    return
-                
+                    }
+                    if retry_after is not None:
+                        error_chunk["error"]["retry_after"] = retry_after
+                    yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n".encode()
+                return
+
+            try:
                 if account is not None:
                     state.pool.note_success(account.id)
                 state.breaker_note_success(client.endpoint, body.get("model", ""))
@@ -2165,9 +2459,29 @@ async def stream_upstream(
                             if cleaned_content:
                                 response_text += cleaned_content
                             
-                            # 记录检测到的工具调用
-                            if chunk_tool_calls:
+                            # 记录检测到的工具调用（parse_tool_calls 返回 OpenAI 格式：
+                            # {"id", "type", "function": {"name", "arguments"}}）
+                            if chunk_tool_calls and "choices" in chunk and chunk["choices"]:
+                                start_idx = len(detected_tool_calls)
                                 detected_tool_calls.extend(chunk_tool_calls)
+                                choice = chunk["choices"][0]
+                                if not isinstance(choice.get("delta"), dict):
+                                    choice["delta"] = {}
+                                choice["finish_reason"] = "tool_calls"
+                                choice["delta"]["tool_calls"] = [
+                                    {
+                                        "index": start_idx + idx,
+                                        "id": call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": call["function"]["name"],
+                                            "arguments": call["function"].get("arguments", "{}")
+                                            if isinstance(call["function"].get("arguments"), str)
+                                            else json.dumps(call["function"].get("arguments", {}), ensure_ascii=False),
+                                        },
+                                    }
+                                    for idx, call in enumerate(chunk_tool_calls)
+                                ]
                             
                             # 修改 chunk 中的 content 为清理后的内容
                             if "choices" in chunk and len(chunk["choices"]) > 0:
@@ -2175,23 +2489,12 @@ async def stream_upstream(
                                     chunk["choices"][0]["delta"] = {}
                                 chunk["choices"][0]["delta"]["content"] = cleaned_content
                         
-                        # 如果检测到工具调用，添加 tool_calls 字段
-                        if detected_tool_calls and dsml_buffer.should_emit_tool_calls():
-                            if "choices" in chunk and len(chunk["choices"]) > 0:
-                                chunk["choices"][0]["finish_reason"] = "tool_calls"
-                                # 将检测到的工具调用转换为 OpenAI 格式
-                                chunk["choices"][0]["delta"]["tool_calls"] = [
-                                    {
-                                        "index": idx,
-                                        "id": f"call_{uuid.uuid4().hex[:24]}",
-                                        "type": "function",
-                                        "function": {
-                                            "name": tc["name"],
-                                            "arguments": json.dumps(tc["input"], ensure_ascii=False)
-                                        }
-                                    }
-                                    for idx, tc in enumerate(detected_tool_calls)
-                                ]
+                        # 已检测到 DSML 工具调用时，若上游最终给出 stop，改成 tool_calls；
+                        # 不在后续 chunk 里重复附带 tool_calls（避免重复调用和新 id）。
+                        if detected_tool_calls and chunk.get("choices"):
+                            choice = chunk["choices"][0]
+                            if choice.get("finish_reason"):
+                                choice["finish_reason"] = "tool_calls"
                         
                         yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()
                     
@@ -2343,13 +2646,9 @@ async def stream_upstream(
         diagnostic("stream_timeout", protocol=protocol, chunks=chunk_count,
             elapsed=round(time.time() - stream_start_time, 2), error=str(exc))
         state.write_log("stream_timeout", protocol=protocol, chunks=chunk_count, error=str(exc))
-        error_chunk = {
-            "error": {
-                "message": f"stream timeout after {chunk_count} chunks",
-                "type": "timeout_error"
-            }
-        }
-        yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n".encode()
+        yield _upstream_stream_error_frame(
+            {"message": f"stream timeout after {chunk_count} chunks", "type": "timeout_error"},
+            protocol, responses_state, anthropic_state)
 
     except httpx.TransportError as exc:
         # 上游传输层中断：连接被重置 / SSE 流意外关闭 / 分块解码失败等。
@@ -2684,11 +2983,13 @@ async def collect_upstream(
                                 if tc.get("function", {}).get("arguments"):
                                     tool_calls_dict[idx]["function"]["arguments"] += tc.get("function", {}).get("arguments")
 
-                        # 缓冲区滞留内容（未闭合标签、代码里的 '<' 之后的文本）
-                        # 必须补回来，否则非流式响应会丢尾巴。
-                        tail_text = dsml_buffer.flush()
-                        if tail_text:
-                            content += tail_text
+                # 缓冲区滞留内容（未闭合标签、代码里的 '<' 之后的文本）
+                # 必须补回来，否则非流式响应会丢尾巴。只能在整条流结束后 flush 一次；
+                # 之前误缩进到 for choice 循环里，导致每个 chunk 都提前清空 buffer，
+                # 跨 chunk 的 DSML 工具调用被拆散并泄露为普通文本。
+                tail_text = dsml_buffer.flush()
+                if tail_text:
+                    content += tail_text
 
             finally:
                 await resp.aclose()
@@ -2793,13 +3094,17 @@ def convert_nonstream(data: dict[str, Any], protocol: str, original: dict[str, A
                 "name": fn.get("name", ""),
                 "input": arguments
             })
+        stop_reason_map = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
+        stop_reason = stop_reason_map.get(choice.get("finish_reason") or "")
+        if not stop_reason:
+            stop_reason = "tool_use" if message.get("tool_calls") else "end_turn"
         return {
             "id": "msg_" + uuid.uuid4().hex,
             "type": "message",
             "role": "assistant",
             "model": (original or {}).get("model", data.get("model", "default")),
             "content": content_blocks,
-            "stop_reason": "tool_use" if message.get("tool_calls") else "end_turn",
+            "stop_reason": stop_reason,
             "stop_sequence": None,
             "usage": {
                 "input_tokens": (data.get("usage") or {}).get("prompt_tokens", 0),
@@ -2808,36 +3113,43 @@ def convert_nonstream(data: dict[str, Any], protocol: str, original: dict[str, A
         }
     
     elif protocol == "responses":
-        # 构建 content 数组（文本 + 工具调用）
-        content_parts = []
+        # Responses 的 output 是 item 列表：message 与 function_call 平级，
+        # function_call.arguments 必须是 JSON 字符串（不是解析后的 dict）。
+        output_items: list[dict[str, Any]] = []
         if content:
-            content_parts.append({"type": "output_text", "text": content})
-        
-        # 处理工具调用
+            output_items.append({
+                "id": "msg_" + uuid.uuid4().hex,
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": content, "annotations": []}],
+            })
         for call in message.get("tool_calls") or []:
             fn = call.get("function") or {}
-            try:
-                arguments = json.loads(fn.get("arguments", "{}"))
-            except json.JSONDecodeError:
-                arguments = fn.get("arguments", "")
-            
-            content_parts.append({
+            raw_arguments = fn.get("arguments", "{}")
+            if not isinstance(raw_arguments, str):
+                raw_arguments = json.dumps(raw_arguments, ensure_ascii=False)
+            item_id = call.get("id") or ("fc_" + uuid.uuid4().hex[:24])
+            output_items.append({
+                "id": item_id,
                 "type": "function_call",
-                "id": call.get("id", ""),
+                "call_id": item_id,
                 "name": fn.get("name", ""),
-                "arguments": arguments
+                "arguments": raw_arguments,
+                "status": "completed",
             })
-        
+        usage = data.get("usage") or {}
         return {
             "id": "resp_" + uuid.uuid4().hex,
             "object": "response",
             "created_at": now_s(),
             "status": "completed",
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "content": content_parts
-            }]
+            "output": output_items,
+            "usage": {
+                "input_tokens": usage.get("prompt_tokens", 0),
+                "output_tokens": usage.get("completion_tokens", 0),
+                "total_tokens": usage.get("total_tokens", 0),
+            },
         }
     
     return data
@@ -2975,13 +3287,19 @@ async def api_delete_account(acc_id: str):
 
 @app.post("/api/accounts/checkin-all")
 async def api_checkin_all():
-    results = await asyncio.to_thread(get_state().pool.checkin_all, "manual")
+    state = get_state()
+    results = await asyncio.to_thread(state.pool.checkin_all, "manual")
+    if any(r.get("ok") for r in results):
+        state._credits_cache = None
     return {"ok": all(r.get("ok") for r in results), "results": results}
 
 
 @app.post("/api/accounts/{acc_id}/checkin")
 async def api_checkin_account(acc_id: str):
-    result = await asyncio.to_thread(get_state().pool.checkin, acc_id, "manual")
+    state = get_state()
+    result = await asyncio.to_thread(state.pool.checkin, acc_id, "manual")
+    if result.get("ok"):
+        state._credits_cache = None
     return {"ok": bool(result.get("ok")), "result": result}
 
 
@@ -3112,11 +3430,19 @@ def main():
                         help="消耗速率告警阈值：10 分钟窗口消耗占剩余额度比例（默认 0.3）。"
                              "拿不到上游 credits 时改用 token 兜底阈值 "
                              f"{BURN_FALLBACK_TOKENS} tokens/10min")
+    parser.add_argument("--api-key", default=None,
+                        help="可选 API Key：配置后 /v1/* 需要 Authorization: Bearer <key> 或 X-API-Key；"
+                             "绑定非回环地址时强制要求此参数或 CODEBUDDY_API_KEY 环境变量")
     args = parser.parse_args()
+
+    api_key = (args.api_key or os.getenv("CODEBUDDY_API_KEY") or "").strip() or None
+    if args.host not in LOOPBACK_HOSTS and not api_key:
+        parser.error("监听非回环地址（--host %s）时必须配置 --api-key 或 CODEBUDDY_API_KEY" % args.host)
+    configure_security(args.host, api_key)
     
     # 设置日志
     log_dir = args.log_file.parent if args.log_file else pathlib.Path("logs")
-    logger = setup_logging(log_dir)
+    logger = setup_logging(log_dir, getattr(args, "port", None))
     
     # 解析 x-device-token：CLI > 环境变量 > 自动发现
     device_token, token_source = resolve_device_token(args.device_token)

@@ -151,15 +151,28 @@ class TestConversationId:
             "messages": [{"role": "system", "content": "sys prompt"}, {"role": "user", "content": "hi"}],
             "tools": [{"name": "t1"}],
         }
+        # 同一会话的下一轮：历史保留同一个首条 user，只追加 assistant/user
         body_b = {
             "model": "gpt-5.5",
-            "messages": [{"role": "system", "content": "sys prompt"}, {"role": "user", "content": "other turn"}],
+            "messages": [
+                {"role": "system", "content": "sys prompt"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "next turn"},
+            ],
             "tools": [{"name": "t1"}],
         }
         id1 = state.get_conversation_id(body_a)
         id2 = state.get_conversation_id(body_b)
         assert id1 == id2
         assert HEX32.match(id1)
+        # 不同首条 user 的两个新会话不能复用 conversation_id
+        other = {
+            "model": "gpt-5.5",
+            "messages": [{"role": "system", "content": "sys prompt"}, {"role": "user", "content": "other"}],
+            "tools": [{"name": "t1"}],
+        }
+        assert state.get_conversation_id(other) != id1
 
     def test_different_fingerprint_different_conv_id(self, tmp_path):
         state = _make_state(tmp_path)
@@ -426,7 +439,12 @@ class TestForwardChatFingerprint:
         self._post(body)
         body2 = {
             "model": "gpt-5.5",
-            "messages": [{"role": "system", "content": "stable system"}, {"role": "user", "content": "turn2"}],
+            "messages": [
+                {"role": "system", "content": "stable system"},
+                {"role": "user", "content": "turn1"},
+                {"role": "assistant", "content": "reply1"},
+                {"role": "user", "content": "turn2"},
+            ],
             "stream": False,
         }
         self._post(body2)

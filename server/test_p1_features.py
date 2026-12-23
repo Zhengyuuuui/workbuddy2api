@@ -262,9 +262,14 @@ def harness(tmp_path, monkeypatch):
 
 
 def _chat_body(system: str, user: str = "hi", **extra) -> dict:
+    """构造 Chat 请求；history 传入同一会话之前轮次（保留首条 user 相同）。"""
+    history = extra.pop("history", [])
+    messages = [{"role": "system", "content": system}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user})
     body = {
         "model": "gpt-5.5",
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "messages": messages,
         "stream": False,
     }
     body.update(extra)
@@ -315,7 +320,11 @@ class TestPreviousResponseId:
                           (["data: [DONE]"], None)]
         r1 = harness.post(_chat_body("prev-chain", "turn1"))
         assert r1.status_code == 200
-        r2 = harness.post(_chat_body("prev-chain", "turn2"))
+        r2 = harness.post(_chat_body(
+            "prev-chain", "turn2",
+            history=[{"role": "user", "content": "turn1"},
+                     {"role": "assistant", "content": "turn1"}],
+        ))
         assert r2.status_code == 200
         payloads = harness.payloads()
         assert "previous_response_id" not in payloads[0]
@@ -328,8 +337,12 @@ class TestPreviousResponseId:
         harness.script = [([_sse_chunk(self.RID), "data: [DONE]"], None),
                           (["data: [DONE]"], None)]
         harness.post(_chat_body("prev-explicit", "turn1"))
-        harness.post(_chat_body("prev-explicit", "turn2",
-                                previous_response_id="cmb-client-keep"))
+        harness.post(_chat_body(
+            "prev-explicit", "turn2",
+            history=[{"role": "user", "content": "turn1"},
+                     {"role": "assistant", "content": "turn1"}],
+            previous_response_id="cmb-client-keep",
+        ))
         assert harness.payloads()[1]["previous_response_id"] == "cmb-client-keep"
 
     def test_broken_stream_does_not_record(self, harness):
@@ -340,7 +353,11 @@ class TestPreviousResponseId:
         assert r1.status_code == 502
         conv_id = harness.state.get_conversation_id(body)
         assert harness.state.peek_previous_response_id(conv_id) is None
-        r2 = harness.post(_chat_body("prev-broken", "turn2"))
+        r2 = harness.post(_chat_body(
+            "prev-broken", "turn2",
+            history=[{"role": "user", "content": "turn1"},
+                     {"role": "assistant", "content": "turn1"}],
+        ))
         assert r2.status_code == 200
         assert "previous_response_id" not in harness.payloads()[1]
 
@@ -352,7 +369,11 @@ class TestPreviousResponseId:
         assert resp.status_code == 200
         conv_id = harness.state.get_conversation_id(body)
         assert harness.state.peek_previous_response_id(conv_id) == self.RID
-        harness.post(_chat_body("prev-stream", "turn2"))
+        harness.post(_chat_body(
+            "prev-stream", "turn2",
+            history=[{"role": "user", "content": "turn1"},
+                     {"role": "assistant", "content": "turn1"}],
+        ))
         assert harness.payloads()[1]["previous_response_id"] == self.RID
 
     def test_overflow_protection(self, harness):
@@ -382,7 +403,11 @@ class TestExtractUpstreamResponseId:
 class TestB3TraceReuse:
     def test_same_conv_reuses_traceid_spanid_differs(self, harness):
         harness.post(_chat_body("b3-stable", "turn1"))
-        harness.post(_chat_body("b3-stable", "turn2"))
+        harness.post(_chat_body(
+            "b3-stable", "turn2",
+            history=[{"role": "user", "content": "turn1"},
+                     {"role": "assistant", "content": "turn1"}],
+        ))
         h1, h2 = harness.captured[0]["headers"], harness.captured[1]["headers"]
         assert h1["x-conversation-id"] == h2["x-conversation-id"]
         assert HEX32.match(h1["x-b3-traceid"])

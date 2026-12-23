@@ -366,7 +366,8 @@ def test_checkin_already_and_pending(tmp_path, monkeypatch):
     r = pool.checkin("default")
     assert r["ok"] is False and r["state"] == "pending"
     pub = pool.public_accounts()[0]
-    assert pub["last_checkin_result"] == "pending"
+    # 当天已经成功签到后，后续 pending/failed 尝试不能把成功状态覆盖掉
+    assert pub["last_checkin_result"] == "already"
 
 
 def test_checkin_already_keeps_original_checkin_time(tmp_path, monkeypatch):

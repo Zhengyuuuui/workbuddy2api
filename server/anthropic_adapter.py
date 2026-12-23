@@ -132,12 +132,11 @@ def _convert_anthropic_message(msg: dict) -> list[dict]:
                     "content": str(result_content),
                 })
         
-        # 添加user文本消息
+        # Chat 协议要求 tool 结果紧跟在带 tool_calls 的 assistant 消息之后，
+        # 因此同一 Anthropic user 消息里的 tool_result 必须先于随附文本输出。
+        messages.extend(tool_results)
         if text_parts:
             messages.append({"role": "user", "content": "\n".join(text_parts)})
-        
-        # 添加tool结果消息
-        messages.extend(tool_results)
     
     # 其他角色（system等）
     else:
@@ -198,6 +197,8 @@ def anthropic_request_to_chat(body: dict) -> dict:
                 "reasoning_effort", "thinking"):
         if key in body:
             chat[key] = body[key]
+    if "stop_sequences" in body and "stop" not in chat:
+        chat["stop"] = body["stop_sequences"]
     
     return chat
 
@@ -293,6 +294,18 @@ class AnthropicStreamConverter:
         self.finish_reason: str | None = None
         self.usage: dict | None = None
         self.open_blocks: set[int] = set()  # 已打开但未关闭的块index
+
+    def _close_open_blocks(self, events: list[tuple[str, dict]],
+                           except_index: int | None = None) -> None:
+        """按 Anthropic 要求关闭当前打开块（可与 except_index 指定的块并存）。"""
+        for index in sorted(list(self.open_blocks)):
+            if index == except_index:
+                continue
+            events.append(("content_block_stop", {
+                "type": "content_block_stop",
+                "index": index,
+            }))
+            self.open_blocks.discard(index)
     
     def feed_chunk(self, chunk: dict) -> list[tuple[str, dict]]:
         """处理一个Chat SSE chunk，返回Anthropic事件列表"""
@@ -334,6 +347,7 @@ class AnthropicStreamConverter:
                 # 首次思考：关掉还未写内容的 text 块不可能发生（思考总在前），
                 # 直接打开 thinking 块。
                 if self.thinking_block_index is None:
+                    self._close_open_blocks(events)
                     self.thinking_block_index = self.next_anthropic_index
                     self.next_anthropic_index += 1
                     self.open_blocks.add(self.thinking_block_index)
@@ -358,14 +372,7 @@ class AnthropicStreamConverter:
                 # Anthropic 要求块按顺序打开/关闭，所以若 thinking 块还开着，
                 # 必须先关掉它再开 text 块，否则客户端会报块交错错误。
                 if self.text_block_index is None:
-                    if self.thinking_block_index is not None and \
-                            self.thinking_block_index in self.open_blocks:
-                        events.append(("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": self.thinking_block_index,
-                        }))
-                        self.open_blocks.discard(self.thinking_block_index)
-
+                    self._close_open_blocks(events)
                     self.text_block_index = self.next_anthropic_index
                     self.next_anthropic_index += 1
                     self.open_blocks.add(self.text_block_index)
@@ -408,9 +415,10 @@ class AnthropicStreamConverter:
                 fn_name = fn.get("name")
                 fn_args = fn.get("arguments")
                 
-                # 首次见到工具名：打开tool_use块
+                # 首次见到工具名：打开tool_use块（前面打开的 thinking/text/其他工具块必须先关闭）
                 if fn_name and not slot["name"]:
                     slot["name"] = fn_name
+                    self._close_open_blocks(events, except_index=anthropic_index)
                     self.open_blocks.add(anthropic_index)
                     events.append(("content_block_start", {
                         "type": "content_block_start",
@@ -423,8 +431,8 @@ class AnthropicStreamConverter:
                         },
                     }))
                 
-                # arguments增量
-                if fn_args:
+                # arguments增量（必须先看到工具名打开块，否则客户端收到无块归属的 delta）
+                if fn_args and slot["name"]:
                     slot["arguments"] += fn_args
                     events.append(("content_block_delta", {
                         "type": "content_block_delta",
@@ -444,6 +452,7 @@ class AnthropicStreamConverter:
                 "type": "content_block_stop",
                 "index": index,
             }))
+        self.open_blocks.clear()
         
         # 映射finish_reason
         stop_reason_map = {

@@ -24,6 +24,7 @@ import os
 import pathlib
 import random
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -87,6 +88,14 @@ def detect_realm(endpoint: str | None, platform: str | None) -> str:
     if pf == "workbuddy-ai" or "workbuddy.ai" in ep or "codebuddy.ai" in ep:
         return "globe"
     return "cn"
+
+
+def _client_platform() -> str:
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("win"):
+        return "windows"
+    return "linux"
 
 
 def _today() -> str:
@@ -448,7 +457,13 @@ class AccountPool:
         self._last_scheduler_summary: list[dict[str, Any]] | None = None
         self._credits_cache: dict[str, dict[str, Any]] = {}
         self._credits_fetched_at: float = 0.0
+        self._credits_generation: int = 0
         self._credits_lock = threading.Lock()
+        self._credits_fetch_lock = threading.Lock()
+        self._refresh_locks: dict[str, threading.Lock] = {}
+        self._save_dirty: bool = False
+        self._last_save_at: float = 0.0
+        self._save_timer: threading.Timer | None = None
         if persist and self.path is not None:
             self._load()
 
@@ -576,20 +591,50 @@ class AccountPool:
 
     # ------------------------------------------------------------------ 持久化
 
-    def _save(self) -> None:
+    def _write_snapshot_locked(self) -> None:
+        if not self.persist or self.path is None:
+            return
+        payload = {
+            "version": 1,
+            "realm": self.realm,
+            "settings": self.settings,
+            "accounts": [a.to_dict() for a in self.accounts],
+        }
+        try:
+            _atomic_write_json(self.path, payload, mode=0o600)
+            self._last_save_at = time.time()
+            self._save_dirty = False
+        except OSError:
+            pass
+
+    def _flush_dirty_save(self) -> None:
+        with self._lock:
+            self._save_timer = None
+            if self._save_dirty:
+                self._write_snapshot_locked()
+
+    def _save(self, *, force: bool = True, min_interval: float = 2.0) -> None:
+        """持久化账号状态。
+
+        force=True 用于账号增删改 / 签到 / 设置等低频关键操作，立即落盘；
+        force=False 用于请求热路径（acquire/usage/note_success 等），最多每
+        min_interval 秒写一次，且写盘在延迟计时器里进行，避免每个请求在全局
+        锁内同步 fsync 阻塞事件循环。
+        """
         if not self.persist or self.path is None:
             return
         with self._lock:
-            payload = {
-                "version": 1,
-                "realm": self.realm,
-                "settings": self.settings,
-                "accounts": [a.to_dict() for a in self.accounts],
-            }
-            try:
-                _atomic_write_json(self.path, payload, mode=0o600)
-            except OSError:
-                pass
+            self._save_dirty = True
+            now = time.time()
+            if not force and (now - self._last_save_at) < min_interval:
+                if self._save_timer is None:
+                    delay = max(0.05, min_interval - (now - self._last_save_at))
+                    timer = threading.Timer(delay, self._flush_dirty_save)
+                    timer.daemon = True
+                    self._save_timer = timer
+                    timer.start()
+                return
+            self._write_snapshot_locked()
 
     def save_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -750,11 +795,18 @@ class AccountPool:
             self._affinity = {k: v for k, v in self._affinity.items() if v != acc_id}
             path = pathlib.Path(acc.session_file) if acc.session_file else None
             try:
-                if (path and self.sessions_dir and path.exists()
-                        and str(path.resolve()).startswith(str(self.sessions_dir.resolve()))):
-                    path.unlink()
+                if path and self.sessions_dir and path.exists():
+                    resolved = path.resolve()
+                    sessions_root = self.sessions_dir.resolve()
+                    # 用 is_relative_to 代替字符串前缀判断，避免 /sessions-evil 绕过
+                    if resolved.is_relative_to(sessions_root) and resolved != sessions_root:
+                        resolved.unlink()
             except OSError:
                 pass
+            self._refresh_locks.pop(acc_id, None)
+            self._auto_attempted = {k for k in self._auto_attempted if k[0] != acc_id}
+            self._credits_cache.pop(acc_id, None)
+            self._credits_fetched_at = 0.0
             self._save()
             return True
 
@@ -892,6 +944,12 @@ class AccountPool:
             "message": "等待浏览器完成登录…",
         }
         with self._lock:
+            # 清理已超时的待登录记录，避免长期运行内存增长
+            cutoff = time.time() - 900
+            self._pending_logins = {
+                k: v for k, v in self._pending_logins.items()
+                if v.get("created", 0) >= cutoff
+            }
             self._pending_logins[state] = info
 
         def _poll() -> None:
@@ -952,30 +1010,39 @@ class AccountPool:
             info = self._pending_logins.get(str(state or ""))
             if not info:
                 return {"status": "unknown", "message": "state 不存在或已过期"}
+            if info.get("status") == "pending" and time.time() - info.get("created", 0) > 900:
+                return {"status": "unknown", "message": "state 不存在或已过期"}
             return {k: v for k, v in info.items() if k != "created"}
 
     # ------------------------------------------------------------------ 认证 / 选择 / 限额
 
     def _ensure_client_auth(self, acc: Account) -> None:
-        """非交互式确保 token 可用：过期则尝试 refresh，失败抛异常（不弹浏览器登录）。"""
-        client = acc.client
-        if client is None:
-            raise RuntimeError(acc.load_error or "客户端未初始化")
-        auth = ((getattr(client, "session", None) or {}).get("auth") or {})
-        token = auth.get("accessToken")
-        exp_ms = _token_exp_ms(client)
-        now_ms = int(time.time() * 1000)
-        if token and (not exp_ms or exp_ms > now_ms + 60_000):
-            return
-        if not auth.get("refreshToken"):
-            raise RuntimeError("access token 已过期且没有 refreshToken，请重新登录")
-        refresh = getattr(client, "refresh", None)
-        if not callable(refresh):
-            raise RuntimeError("access token 已过期，客户端不支持 refresh")
-        ok = refresh()
-        if not ok:
-            raise RuntimeError("refresh token 刷新失败，请重新登录")
-        # refresh 成功后会写入 session 文件并更新 client.session
+        """非交互式确保 token 可用：过期则尝试 refresh，失败抛异常（不弹浏览器登录）。
+
+        每个账号单独加刷新锁：并发请求同时发现 token 过期时只允许一个线程
+        调用上游 refresh，其他请求等待后复用新 token，避免 refresh token 竞争。
+        """
+        with self._lock:
+            lock = self._refresh_locks.setdefault(acc.id, threading.Lock())
+        with lock:
+            client = acc.client
+            if client is None:
+                raise RuntimeError(acc.load_error or "客户端未初始化")
+            auth = ((getattr(client, "session", None) or {}).get("auth") or {})
+            token = auth.get("accessToken")
+            exp_ms = _token_exp_ms(client)
+            now_ms = int(time.time() * 1000)
+            if token and (not exp_ms or exp_ms > now_ms + 60_000):
+                return
+            if not auth.get("refreshToken"):
+                raise RuntimeError("access token 已过期且没有 refreshToken，请重新登录")
+            refresh = getattr(client, "refresh", None)
+            if not callable(refresh):
+                raise RuntimeError("access token 已过期，客户端不支持 refresh")
+            ok = refresh()
+            if not ok:
+                raise RuntimeError("refresh token 刷新失败，请重新登录")
+            # refresh 成功后会写入 session 文件并更新 client.session
 
     def mark_error(self, acc_id: str, message: str) -> None:
         with self._lock:
@@ -984,7 +1051,7 @@ class AccountPool:
                 return
             acc.last_error = str(message)[:500]
             acc.last_error_at = _now_iso()
-            self._save()
+            self._save(force=False)
 
     def note_success(self, acc_id: str) -> None:
         with self._lock:
@@ -1000,7 +1067,7 @@ class AccountPool:
                 acc.cooldown_until = 0.0
                 changed = True
             if changed:
-                self._save()
+                self._save(force=False)
 
     def note_rate_limit(self, acc_id: str, text: str | None) -> float:
         """记录某账号被上游限频，冷却到上游给的 reset 时间（解析不出默认 300s）。"""
@@ -1012,7 +1079,7 @@ class AccountPool:
             acc.cooldown_until = max(acc.cooldown_until, reset_at)
             acc.last_error = f"上游限频: {(text or '')[:300]}"
             acc.last_error_at = _now_iso()
-            self._save()
+            self._save(force=False)
             return max(0.0, acc.cooldown_until - time.time())
 
     def note_error(self, acc_id: str, text: str | None) -> None:
@@ -1022,7 +1089,7 @@ class AccountPool:
                 return
             acc.last_error = str(text or "")[:500]
             acc.last_error_at = _now_iso()
-            self._save()
+            self._save(force=False)
 
     def record_usage(self, acc_id: str, usage: dict[str, Any] | None) -> None:
         if not isinstance(usage, dict):
@@ -1043,7 +1110,7 @@ class AccountPool:
                 return
             self._reset_usage(acc)
             acc.usage_tokens_today += tokens
-            self._save()
+            self._save(force=False)
 
     def acquire(self, conv_id: str | None = None, model: str | None = None,
                 exclude_ids: set[str] | None = None) -> tuple[Account, Any]:
@@ -1116,7 +1183,7 @@ class AccountPool:
                         # 简单清理最旧的键
                         for k in list(self._affinity)[:128]:
                             self._affinity.pop(k, None)
-                self._save()
+                self._save(force=False)
                 return acc, acc.client
         raise AccountPoolError(
             f"所有账号认证失败：{last_exc or '未知错误'}（请检查登录态）",
@@ -1158,7 +1225,7 @@ class AccountPool:
             "X-No-Enterprise-Id": "1",
             "X-Product": "SaaS",
             "X-Client-Version": cfg["desktop_version"],
-            "X-Client-Platform": "darwin",
+            "X-Client-Platform": _client_platform(),
             "X-Client-Product": cfg["client_product"],
         }
         if profile.get("enterpriseId"):
@@ -1297,10 +1364,20 @@ class AccountPool:
             if acc is None:
                 return
             state = result.get("state") or "failed"
-            if state in ("checked", "already") and result.get("ok"):
+            today = _today()
+            ok = bool(result.get("ok")) and state in ("checked", "already")
+            # 当天已经成功签到过：之后手动重复点击/调度返回 already 或失败（网络
+            # 抖动）都不能把 UI 上的成功状态覆盖成失败/待处理。
+            already_ok_today = bool(
+                acc.last_checkin and str(acc.last_checkin).startswith(today)
+                and acc.last_checkin_result in ("checked", "already")
+            )
+            if already_ok_today and not ok:
+                return
+            if ok:
                 # 与上游一致：already 只在当天还没有记录时才补写，保留当天真实
                 # 签到成功时间，不被之后重复点击覆盖成点击时刻。
-                if state == "checked" or not (acc.last_checkin and str(acc.last_checkin).startswith(_today())):
+                if state == "checked" or not (acc.last_checkin and str(acc.last_checkin).startswith(today)):
                     acc.last_checkin = _now_iso()
             acc.last_checkin_result = state
             detail = result.get("msg") or result.get("error") or ""
@@ -1309,10 +1386,24 @@ class AccountPool:
             if trigger:
                 detail = f"[{trigger}] {detail}".strip()
             acc.last_checkin_detail = detail[:400]
-            if not result.get("ok") and result.get("error"):
+            if not ok and result.get("error"):
                 acc.last_error = f"签到失败: {result['error']}"[:500]
                 acc.last_error_at = _now_iso()
             self._save()
+            invalidate_credits = ok
+        if invalidate_credits:
+            self.invalidate_credits()
+
+    def invalidate_credits(self, acc_id: str | None = None) -> None:
+        """清空余额缓存；签到成功/账号变更后调用，避免控制台继续显示旧余额。"""
+        with self._credits_lock:
+            self._credits_generation += 1
+            if acc_id is None:
+                self._credits_cache = {}
+                self._credits_fetched_at = 0.0
+            else:
+                self._credits_cache.pop(acc_id, None)
+                self._credits_fetched_at = 0.0
 
     def checkin_all(self, trigger: str = "manual") -> list[dict[str, Any]]:
         with self._lock:
@@ -1417,28 +1508,43 @@ class AccountPool:
     # ------------------------------------------------------------------ 每个账号余额
 
     def fetch_all_credits(self, *, refresh: bool = False, ttl: float = 120.0) -> dict[str, Any]:
-        """并发拉取所有账号余额；结果缓存 ttl 秒，refresh=True 强制刷新。"""
-        now = time.time()
-        with self._credits_lock:
-            if (not refresh and self._credits_cache
-                    and (now - self._credits_fetched_at) < ttl):
-                return {
-                    "realm": self.realm,
-                    "credits": {k: dict(v) for k, v in self._credits_cache.items()},
-                    "fetched_at": int(self._credits_fetched_at),
-                    "cached": True,
-                }
+        """并发拉取所有账号余额；结果缓存 ttl 秒，refresh=True 强制刷新。
+
+        网络请求不持有 `_credits_lock`（否则拉取期间所有读缓存的请求都会被
+        阻塞）；用独立的 `_credits_fetch_lock` 串行化刷新，并用 generation
+        防止「刷新开始后签到成功清缓存」被旧结果写回。
+        """
+        with self._credits_fetch_lock:
+            now = time.time()
+            with self._credits_lock:
+                if (not refresh and self._credits_cache
+                        and (now - self._credits_fetched_at) < ttl):
+                    return {
+                        "realm": self.realm,
+                        "credits": {k: dict(v) for k, v in self._credits_cache.items()},
+                        "fetched_at": int(self._credits_fetched_at),
+                        "cached": True,
+                    }
+                generation = self._credits_generation
             with self._lock:
-                items = [(a.id, a.client) for a in self.accounts]
+                items = list(self.accounts)
             results: dict[str, dict[str, Any]] = {}
             futures = {}
             with ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as ex:
-                for aid, client in items:
-                    if client is None:
+                for acc in items:
+                    aid = acc.id
+                    if acc.client is None:
                         results[aid] = {"available": False, "status": "unavailable",
                                         "error": "客户端未加载", "fetched_at": int(now)}
                         continue
-                    futures[ex.submit(fetch_credits_for_client, client, self.realm)] = aid
+                    try:
+                        self._ensure_client_auth(acc)
+                    except Exception as exc:
+                        results[aid] = {"available": False, "status": "unavailable",
+                                        "error": f"auth_failed: {exc}"[:200],
+                                        "fetched_at": int(now)}
+                        continue
+                    futures[ex.submit(fetch_credits_for_client, acc.client, self.realm)] = aid
                 for fut, aid in futures.items():
                     try:
                         results[aid] = fut.result()
@@ -1446,12 +1552,18 @@ class AccountPool:
                         results[aid] = {"available": False, "status": "unavailable",
                                         "error": f"{type(exc).__name__}: {exc}"[:200],
                                         "fetched_at": int(time.time())}
-            self._credits_cache = results
-            self._credits_fetched_at = time.time()
+            fetched_at = time.time()
+            with self._credits_lock:
+                if self._credits_generation == generation:
+                    self._credits_cache = results
+                    self._credits_fetched_at = fetched_at
+                else:
+                    # 拉取过程中发生过缓存失效（例如签到成功），不把旧余额写回缓存
+                    self._credits_fetched_at = 0.0
             return {
                 "realm": self.realm,
                 "credits": {k: dict(v) for k, v in results.items()},
-                "fetched_at": int(self._credits_fetched_at),
+                "fetched_at": int(fetched_at),
                 "cached": False,
             }
 

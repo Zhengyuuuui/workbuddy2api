@@ -12,6 +12,7 @@ import argparse
 import base64
 import json
 import os
+import uuid
 import pathlib
 import sys
 import time
@@ -52,15 +53,27 @@ class CodeBuddyClient:
 
     def _save_session(self, session: dict[str, Any]) -> None:
         self.session_file.parent.mkdir(parents=True, exist_ok=True)
+        # 原子写：先写同目录临时文件再 os.replace，避免进程并发/异常退出时
+        # 留下截断的 session JSON 导致登录态丢失。
+        tmp = self.session_file.with_name(
+            f".{self.session_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(self.session_file, flags, 0o600)
+        fd = os.open(tmp, flags, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(session, stream, ensure_ascii=False, indent=2)
                 stream.write("\n")
-        finally:
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.session_file)
             try:
                 os.chmod(self.session_file, 0o600)
+            except OSError:
+                pass
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
             except OSError:
                 pass
         self.session = session
@@ -221,7 +234,12 @@ class CodeBuddyClient:
         )
         if not isinstance(payload, dict) or not payload.get("accessToken"):
             return False
-        self._save_session({**self.session, "auth": payload})
+        # 刷新响应可能不返回 refreshToken/domain，不能整体替换丢掉旧字段；
+        # 若响应没有 expiresAt 则移除旧值，交给 JWT exp 判断真实过期时间。
+        merged = {**auth, **payload}
+        if not payload.get("expiresAt"):
+            merged.pop("expiresAt", None)
+        self._save_session({**self.session, "auth": merged})
         return True
 
     @staticmethod

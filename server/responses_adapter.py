@@ -34,8 +34,10 @@ def _extract_text(value: Any) -> str:
         parts = []
         for item in value:
             if isinstance(item, dict):
-                if item.get("type") in ("text", "input_text"):
+                if item.get("type") in ("text", "input_text", "output_text"):
                     parts.append(item.get("text", ""))
+                elif item.get("type") == "refusal":
+                    parts.append(item.get("refusal", ""))
             else:
                 parts.append(str(item))
         return "".join(parts)
@@ -297,7 +299,8 @@ class ResponsesStreamConverter:
         self.message_item_added = False
         self.content_part_added = False
         self.text = ""
-        self.function_calls: dict[int, dict] = {}  # index -> {id, name, arguments}
+        self.function_calls: dict[int, dict] = {}  # index -> {id, name, arguments, output_index}
+        self.message_output_index: int | None = None
         self.finish_reason: str | None = None
         self.usage: dict | None = None
         # 每个事件的序号（OpenAI Responses SSE 规范强制字段，见官方 schema）：
@@ -309,6 +312,20 @@ class ResponsesStreamConverter:
         """返回下一个事件的序号（从 0 起，官方事件字段名为 sequence_number）。"""
         self._seq += 1
         return self._seq - 1
+
+    def _function_output_index(self, call_index: int, slot: dict) -> int:
+        """为 function_call 分配不与 message 冲突的 output_index。
+
+        Responses 官方要求所有 output item 的 output_index 唯一。此前直接用
+        Chat tool_call 的 index，导致「文本 + 第一个工具调用」都占用 0。
+        无文本时保留原来的 index 语义（测试依赖 index=2 -> 2）；已有文本消息时
+        整体后移一位（1, 2, ...），并记录到 slot 供后续事件复用。
+        """
+        if "output_index" in slot:
+            return slot["output_index"]
+        base = 1 if self.message_item_added else 0
+        slot["output_index"] = call_index + base
+        return slot["output_index"]
 
     def _response_snapshot(self, status: str, output: list | None = None,
                            usage: dict | None = None) -> dict:
@@ -376,9 +393,14 @@ class ResponsesStreamConverter:
                 # 首次文本：发出output_item.added + content_part.added
                 if not self.message_item_added:
                     self.message_item_added = True
+                    # 若工具调用先于文本到达，message 不能占用 0，顺延到已有工具之后
+                    if self.message_output_index is None:
+                        used = [slot.get("output_index", 0) for slot in self.function_calls.values()]
+                        self.message_output_index = (max(used) + 1) if used else 0
+                    msg_index = self.message_output_index
                     events.append(("response.output_item.added", {
                         "type": "response.output_item.added",
-                        "output_index": 0,
+                        "output_index": msg_index,
                         "sequence_number": self._next_seq(),
                         "item": {
                             "id": self.response_id + "_msg",
@@ -389,12 +411,13 @@ class ResponsesStreamConverter:
                         },
                     }))
 
+                msg_index = self.message_output_index if self.message_output_index is not None else 0
                 if not self.content_part_added:
                     self.content_part_added = True
                     events.append(("response.content_part.added", {
                         "type": "response.content_part.added",
                         "item_id": self.response_id + "_msg",
-                        "output_index": 0,
+                        "output_index": msg_index,
                         "content_index": 0,
                         "sequence_number": self._next_seq(),
                         "part": {"type": "output_text", "text": "", "annotations": []},
@@ -404,7 +427,7 @@ class ResponsesStreamConverter:
                 events.append(("response.output_text.delta", {
                     "type": "response.output_text.delta",
                     "item_id": self.response_id + "_msg",
-                    "output_index": 0,
+                    "output_index": msg_index,
                     "content_index": 0,
                     "sequence_number": self._next_seq(),
                     "delta": text_delta,
@@ -433,9 +456,10 @@ class ResponsesStreamConverter:
                     slot["name"] = fn_name
                     item_id = slot["id"] or f"fc_{self.response_id}_{index}"
                     slot["id"] = item_id
+                    output_index = self._function_output_index(index, slot)
                     events.append(("response.output_item.added", {
                         "type": "response.output_item.added",
-                        "output_index": index,
+                        "output_index": output_index,
                         "sequence_number": self._next_seq(),
                         "item": {
                             "id": item_id,
@@ -450,10 +474,11 @@ class ResponsesStreamConverter:
                 # arguments增量
                 if fn_args:
                     slot["arguments"] += fn_args
+                    output_index = self._function_output_index(index, slot)
                     events.append(("response.function_call_arguments.delta", {
                         "type": "response.function_call_arguments.delta",
                         "item_id": slot["id"] or f"fc_{self.response_id}_{index}",
-                        "output_index": index,
+                        "output_index": output_index,
                         "sequence_number": self._next_seq(),
                         "delta": fn_args,
                     }))
@@ -464,12 +489,13 @@ class ResponsesStreamConverter:
         """流结束，发出done和completed事件"""
         events: list[tuple[str, dict]] = []
 
+        msg_index = self.message_output_index if self.message_output_index is not None else 0
         # 关闭文本块
         if self.content_part_added:
             events.append(("response.output_text.done", {
                 "type": "response.output_text.done",
                 "item_id": self.response_id + "_msg",
-                "output_index": 0,
+                "output_index": msg_index,
                 "content_index": 0,
                 "sequence_number": self._next_seq(),
                 "text": self.text,
@@ -478,7 +504,7 @@ class ResponsesStreamConverter:
             events.append(("response.content_part.done", {
                 "type": "response.content_part.done",
                 "item_id": self.response_id + "_msg",
-                "output_index": 0,
+                "output_index": msg_index,
                 "content_index": 0,
                 "sequence_number": self._next_seq(),
                 "part": {"type": "output_text", "text": self.text, "annotations": []},
@@ -488,7 +514,7 @@ class ResponsesStreamConverter:
         if self.message_item_added:
             events.append(("response.output_item.done", {
                 "type": "response.output_item.done",
-                "output_index": 0,
+                "output_index": msg_index,
                 "sequence_number": self._next_seq(),
                 "item": {
                     "id": self.response_id + "_msg",
@@ -499,11 +525,12 @@ class ResponsesStreamConverter:
                 },
             }))
 
-        # 关闭各个function_call item
+        # 关闭各个function_call item（使用前面分配的 output_index，避免与 message 冲突）
         for index, call in sorted(self.function_calls.items()):
+            output_index = self._function_output_index(index, call)
             events.append(("response.output_item.done", {
                 "type": "response.output_item.done",
-                "output_index": index,
+                "output_index": output_index,
                 "sequence_number": self._next_seq(),
                 "item": {
                     "id": call["id"],
@@ -515,25 +542,26 @@ class ResponsesStreamConverter:
                 },
             }))
 
-        # 构造完整response对象
-        output_items = []
+        # 构造完整response对象，按 output_index 排序
+        indexed_items: list[tuple[int, dict]] = []
         if self.message_item_added:
-            output_items.append({
+            indexed_items.append((msg_index, {
                 "id": self.response_id + "_msg",
                 "type": "message",
                 "role": "assistant",
                 "status": "completed",
                 "content": [{"type": "output_text", "text": self.text, "annotations": []}] if self.text else [],
-            })
+            }))
         for index, call in sorted(self.function_calls.items()):
-            output_items.append({
+            indexed_items.append((self._function_output_index(index, call), {
                 "id": call["id"],
                 "type": "function_call",
                 "call_id": call["id"],
                 "name": call["name"],
                 "arguments": call["arguments"],
                 "status": "completed",
-            })
+            }))
+        output_items = [item for _, item in sorted(indexed_items, key=lambda pair: pair[0])]
 
         # 映射usage（字段集与官方 ResponseUsage 对齐，缺字段会让严格解析器拒绝整条流）
         usage_out = {
