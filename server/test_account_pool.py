@@ -788,6 +788,45 @@ def test_fetch_all_credits_caches_and_updates_public_account(tmp_path, monkeypat
     assert acc["credits"]["total_remain"] == 125
 
 
+def test_refresh_credits_after_checkin_polls_until_settled(tmp_path, monkeypatch):
+    pool, _ = _make_pool(tmp_path)
+    seq = [
+        {"available": True, "status": "ok", "total_remain": 100.0, "total_size": 100.0,
+         "used": 0.0, "usage_ratio": 0.0, "accounts": [], "fetched_at": int(time.time())},
+        {"available": True, "status": "ok", "total_remain": 125.0, "total_size": 125.0,
+         "used": 0.0, "usage_ratio": 0.0, "accounts": [], "fetched_at": int(time.time())},
+    ]
+    calls = []
+
+    def fake_fetch(client, realm=None, timeout=15.0):
+        calls.append(1)
+        return seq[0] if len(calls) == 1 else seq[1]
+
+    monkeypatch.setattr(ap, "fetch_credits_for_client", fake_fetch)
+    pool._credits_cache = {"default": seq[0]}
+    pool.refresh_credits_after_checkin(
+        "default", state="checked", before_remain=100.0,
+        poll_attempts=3, poll_interval=0.0,
+    )
+    assert len(calls) >= 2
+    assert pool._credits_cache["default"]["total_remain"] == 125.0
+
+
+def test_refresh_credits_after_checkin_keeps_cache_invalid_if_not_settled(tmp_path, monkeypatch):
+    pool, _ = _make_pool(tmp_path)
+    stale = {"available": True, "status": "ok", "total_remain": 100.0, "total_size": 100.0,
+             "used": 0.0, "usage_ratio": 0.0, "accounts": [], "fetched_at": int(time.time())}
+
+    monkeypatch.setattr(ap, "fetch_credits_for_client", lambda *a, **kw: stale)
+    pool._credits_cache = {"default": stale}
+    pool.refresh_credits_after_checkin(
+        "default", state="checked", before_remain=100.0,
+        poll_attempts=2, poll_interval=0.0,
+    )
+    assert pool._credits_cache == {}
+    assert pool._credits_fetched_at == 0.0
+
+
 def test_api_credits_and_local_cors(tmp_path, monkeypatch):
     _console_state(tmp_path)
 

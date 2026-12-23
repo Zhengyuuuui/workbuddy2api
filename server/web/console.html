@@ -987,7 +987,8 @@
         const res = r.result || {};
         if (r.ok) toast(`签到成功：${res.msg || res.state || "OK"}`, "ok");
         else toast(`签到未成功：${res.msg || res.error || res.state || "未知原因"}`, "warn", 4800);
-        await loadAccounts();
+        // 服务端签到接口已等入账并刷新余额缓存，这里重新读取即可立即显示新积分
+        await loadAccounts(); await loadOverview(false);
       } catch (err) { toast(`签到请求失败：${err.message}`, "bad"); }
       finally { btn.disabled = false; btn.textContent = "签到"; }
       return;
@@ -1212,7 +1213,11 @@
       if (r.ok) toast(`签到成功：${res.msg || res.state || "OK"}`, "ok");
       else toast(`签到未成功：${res.msg || res.error || res.state || "未知原因"}`, "warn", 4800);
     } catch (err) { toast(`签到失败：${err.message}`, "bad"); }
-    finally { btn.disabled = false; btn.textContent = "立即签到"; await loadCheckin(); }
+    finally {
+      btn.disabled = false; btn.textContent = "立即签到";
+      await Promise.all([loadCheckin(), loadAccounts()]);
+      await loadOverview(false);
+    }
   });
 
   $("#btnSaveCheckin").addEventListener("click", async () => {
@@ -1239,7 +1244,7 @@
       const results = ok.flatMap(r => r.results || []);
       const okN = results.filter(x => x.ok).length;
       toast(`批量签到完成：${okN} / ${results.length} 成功`, results.every(x => x.ok) && ok.length === 2 ? "ok" : "warn", 4200);
-      await loadCheckin(); await loadAccounts();
+      await loadCheckin(); await loadAccounts(); await loadOverview(false);
     } catch (err) { toast(`批量签到失败：${err.message}`, "bad"); }
     finally { btn.disabled = false; btn.textContent = "立即全部签到"; }
   });

@@ -1394,6 +1394,74 @@ class AccountPool:
         if invalidate_credits:
             self.invalidate_credits()
 
+    def cached_credit_remain(self, acc_id: str) -> float | None:
+        """返回缓存中的账号余额 total_remain（无缓存/不可用返回 None）。"""
+        with self._credits_lock:
+            item = self._credits_cache.get(acc_id)
+        if isinstance(item, dict) and item.get("available"):
+            try:
+                return float(item.get("total_remain"))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def refresh_credits_after_checkin(
+        self,
+        acc_id: str,
+        state: str = "checked",
+        before_remain: float | None = None,
+        poll_attempts: int = 4,
+        poll_interval: float = 0.35,
+    ) -> None:
+        """签到成功/已签到后立刻把新积分拉回缓存，缩短控制台余额刷新延迟。
+
+        上游签到接口成功与积分入账偶尔有几百毫秒延迟：当有签到前的余额基准时，
+        短暂轮询直到 total_remain 增加，再刷新整池余额缓存；若始终未增长则保持
+        缓存失效，避免把旧余额又缓存 120 秒。state=already 时直接强制刷新一次。
+        """
+        if state not in ("checked", "already"):
+            return
+        with self._lock:
+            acc = self._find(acc_id)
+        if acc is None:
+            return
+        # 先清掉签到前缓存（checkin 内部 _record_checkin 已清过一次，这里保证幂等）
+        self.invalidate_credits(acc_id)
+        if acc.client is None:
+            return
+        if state == "checked":
+            if before_remain is None:
+                # 没有基准余额时稍等入账，再以第一次成功结果为准
+                time.sleep(min(max(poll_interval, 0.0), 0.35))
+                settled = True
+            else:
+                settled = False
+                for i in range(max(1, poll_attempts)):
+                    if i:
+                        time.sleep(max(0.0, poll_interval))
+                    try:
+                        res = fetch_credits_for_client(acc.client, self.realm)
+                    except Exception:
+                        continue
+                    if not isinstance(res, dict) or not res.get("available"):
+                        continue
+                    try:
+                        remain = float(res.get("total_remain") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if remain > before_remain + 1e-6:
+                        settled = True
+                        break
+                if not settled:
+                    # 仍未见入账：不要缓存旧值，保留失效状态供下一次请求重试
+                    self.invalidate_credits(acc_id)
+                    return
+        # 刷新整池缓存（包含所有账号，保证 /api/credits 能命中完整新鲜快照）
+        try:
+            self.fetch_all_credits(refresh=True)
+        except Exception:
+            self.invalidate_credits(acc_id)
+
     def invalidate_credits(self, acc_id: str | None = None) -> None:
         """清空余额缓存；签到成功/账号变更后调用，避免控制台继续显示旧余额。"""
         with self._credits_lock:

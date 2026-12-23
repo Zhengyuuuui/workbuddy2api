@@ -3288,18 +3288,40 @@ async def api_delete_account(acc_id: str):
 @app.post("/api/accounts/checkin-all")
 async def api_checkin_all():
     state = get_state()
-    results = await asyncio.to_thread(state.pool.checkin_all, "manual")
+    pool = state.pool
+    before = {a.id: pool.cached_credit_remain(a.id) for a in pool.accounts}
+    results = await asyncio.to_thread(pool.checkin_all, "manual")
     if any(r.get("ok") for r in results):
         state._credits_cache = None
+        # 对本次签到涉及的账号立刻等积分入账并刷新缓存，避免控制台读旧缓存
+        for r in results:
+            if r.get("ok"):
+                acc_id = str(r.get("account_id") or "")
+                try:
+                    await asyncio.to_thread(
+                        pool.refresh_credits_after_checkin, acc_id,
+                        str(r.get("state") or "checked"), before.get(acc_id),
+                    )
+                except Exception:
+                    pass
     return {"ok": all(r.get("ok") for r in results), "results": results}
 
 
 @app.post("/api/accounts/{acc_id}/checkin")
 async def api_checkin_account(acc_id: str):
     state = get_state()
-    result = await asyncio.to_thread(state.pool.checkin, acc_id, "manual")
+    pool = state.pool
+    before_remain = pool.cached_credit_remain(acc_id)
+    result = await asyncio.to_thread(pool.checkin, acc_id, "manual")
     if result.get("ok"):
         state._credits_cache = None
+        try:
+            await asyncio.to_thread(
+                pool.refresh_credits_after_checkin, acc_id,
+                str(result.get("state") or "checked"), before_remain,
+            )
+        except Exception:
+            pass
     return {"ok": bool(result.get("ok")), "result": result}
 
 
