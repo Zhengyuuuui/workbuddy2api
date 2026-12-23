@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
+import random
 import re
 import threading
 import time
@@ -323,7 +324,8 @@ def classify_checkin(code: Any, msg: Any) -> str:
     - code=0 + 「今天已签到」是 already 而不是本次成功。
     """
     text = str(msg or "")
-    if any(k in text for k in ("请求处理中", "请勿重复操作", "稍后重试", "processing")):
+    if any(k in text for k in ("处理中", "请勿重复操作", "稍后重试", "稍后再试",
+                               "系统繁忙", "processing")):
         return "pending"
     if "失败" in text or "failed" in text.lower():
         return "failed"
@@ -1150,7 +1152,6 @@ class AccountPool:
             "X-User-Id": uid,
             "X-Domain": str(auth.get("domain") or cfg["domain"]),
             "X-CodeBuddy-Request": "1",
-            "Accept-Language": cfg["accept_language"],
             "X-Request-ID": uuid.uuid4().hex,
             "X-Machine-ID": hashlib.md5(f"{uid}:machine".encode()).hexdigest(),
             "X-Session-ID": hashlib.md5(f"{uid}:session".encode()).hexdigest(),
@@ -1166,6 +1167,40 @@ class AccountPool:
         if self.realm == "cn" and self.device_token:
             headers["X-Device-Token"] = self.device_token
         return headers
+
+    def _fetch_checkin_status(self, acc: Account) -> dict[str, Any] | None:
+        """查询上游今日签到状态（checkin-activity-status），用于确认是否真的领到分。"""
+        try:
+            url = self.cfg["endpoint"].rstrip("/") + CHECKIN_STATUS_PATH
+            headers = self._checkin_headers(acc)
+            with httpx.Client(timeout=httpx.Timeout(10.0, read=15.0), trust_env=False) as hc:
+                resp = hc.post(url, headers=headers, json={})
+            text = resp.text or ""
+            if not ("json" in (resp.headers.get("content-type") or "").lower() or text.lstrip().startswith("{")):
+                return None
+            payload = resp.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                return payload["data"]
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _is_transient_checkin_result(result: dict[str, Any]) -> bool:
+        """瞬时失败（DNS/TLS/超时/429/上游处理中）允许短暂退避后重试一次。"""
+        if result.get("ok"):
+            return False
+        status = result.get("http_status")
+        if status in (429, 500, 502, 503, 504):
+            return True
+        text = " ".join(str(result.get(k) or "") for k in ("error", "msg", "state"))
+        keywords = (
+            "ConnectError", "Timeout", "timeout", "超时", "Temporary failure",
+            "nodename nor servname", "Name or service not known", "NameResolutionError",
+            "DNS", "Connection", "SSL", "EOF", "429", "请求处理中", "请勿重复操作",
+            "稍后重试", "稍后再试", "系统繁忙", "processing", "pending",
+        )
+        return any(k in text for k in keywords)
 
     def checkin(self, acc_id: str, trigger: str = "manual") -> dict[str, Any]:
         with self._checkin_lock:
@@ -1185,11 +1220,47 @@ class AccountPool:
                 self._record_checkin(acc, result, trigger)
                 return result
             url = self.cfg["billing_base"].rstrip("/") + CHECKIN_PATH
-            headers = self._checkin_headers(acc)
             result: dict[str, Any] = {"account_id": acc_id, "ok": False, "state": "failed"}
+            resp = None
+            last_exc: Exception | None = None
+            # 与上游 http_json 一致：网络抖动 / TLS EOF / DNS / 429 / 5xx 重试 3 次。
+            for attempt in range(1, 4):
+                headers = self._checkin_headers(acc)
+                try:
+                    with httpx.Client(timeout=httpx.Timeout(15.0, read=20.0), trust_env=False) as hc:
+                        r = hc.post(url, headers=headers, json={})
+                    if r.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                        time.sleep(0.8 * attempt)
+                        continue
+                    resp = r
+                    break
+                except httpx.TransportError as exc:
+                    last_exc = exc
+                    if attempt < 3:
+                        time.sleep(0.8 * attempt)
+                        continue
+                except Exception as exc:
+                    last_exc = exc
+                    break
+            if resp is None:
+                err = last_exc or RuntimeError("unknown error")
+                # 请求可能在网关超时/断连前已被上游处理；查一次今日签到状态，
+                # 避免把「其实已经签到成功并到账」误记成失败。
+                st = self._fetch_checkin_status(acc)
+                if st and st.get("today_checked_in"):
+                    credit = st.get("today_credit")
+                    msg = f"今日已签到（今日 +{credit} 积分）" if credit else "今日已签到"
+                    result.update({
+                        "ok": True, "state": "already", "code": None, "msg": msg,
+                        "data": st,
+                    })
+                    self._record_checkin(acc, result, trigger)
+                    return result
+                result.update({"ok": False, "state": "failed",
+                               "error": f"{type(err).__name__}: {err}"[:300]})
+                self._record_checkin(acc, result, trigger)
+                return result
             try:
-                with httpx.Client(timeout=httpx.Timeout(15.0, read=20.0), trust_env=False) as hc:
-                    resp = hc.post(url, headers=headers, json={})
                 text = resp.text or ""
                 try:
                     payload = resp.json() if "json" in (resp.headers.get("content-type") or "").lower() or text.lstrip().startswith("{") else None
@@ -1227,7 +1298,10 @@ class AccountPool:
                 return
             state = result.get("state") or "failed"
             if state in ("checked", "already") and result.get("ok"):
-                acc.last_checkin = _now_iso()
+                # 与上游一致：already 只在当天还没有记录时才补写，保留当天真实
+                # 签到成功时间，不被之后重复点击覆盖成点击时刻。
+                if state == "checked" or not (acc.last_checkin and str(acc.last_checkin).startswith(_today())):
+                    acc.last_checkin = _now_iso()
             acc.last_checkin_result = state
             detail = result.get("msg") or result.get("error") or ""
             if result.get("code") is not None:
@@ -1320,7 +1394,13 @@ class AccountPool:
         results = []
         for acc_id, key in pending:
             self._auto_attempted.add(key)
-            results.append(self.checkin(acc_id, trigger="scheduler"))
+            res = self.checkin(acc_id, trigger="scheduler")
+            # 上游同款：定时签到遇到瞬时错误（DNS/断连/超时/429/请求处理中）
+            # 退避 5~10 秒后重试一次，避免一次网络抖动直接丢掉当天 100 积分。
+            if self._is_transient_checkin_result(res):
+                time.sleep(random.uniform(5.0, 10.0))
+                res = self.checkin(acc_id, trigger="scheduler")
+            results.append(res)
         with self._lock:
             self._last_scheduler_run = _now_iso()
             self._last_scheduler_summary = [

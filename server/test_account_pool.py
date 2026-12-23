@@ -67,6 +67,7 @@ def test_parse_reset_at_utc8():
     (0, "OK", "checked"),
     (0, "今天已签到", "already"),
     (0, "请求处理中，请勿重复操作", "pending"),
+    (0, "系统繁忙，请稍后再试", "pending"),
     (0, "签到失败：已签到天数不足", "failed"),
     (1, "fail", "failed"),
     (None, "签到失败", "failed"),
@@ -368,6 +369,22 @@ def test_checkin_already_and_pending(tmp_path, monkeypatch):
     assert pub["last_checkin_result"] == "pending"
 
 
+def test_checkin_already_keeps_original_checkin_time(tmp_path, monkeypatch):
+    _FakeHttpxClient.calls = []
+    monkeypatch.setattr(ap.httpx, "Client", _FakeHttpxClient)
+    pool, _ = _make_pool(tmp_path)
+    _FakeHttpxClient.response = _FakeResp(200, {"code": 0, "msg": "OK"})
+    assert pool.checkin("default")["state"] == "checked"
+    first_time = pool.accounts[0].last_checkin
+    # 今天再次点击（HTTP 400 + code 10001 已签到）不应覆盖首次成功时间
+    _FakeHttpxClient.response = _FakeResp(400, {"code": 10001, "msg": "今天已签到，请明天再来"})
+    r = pool.checkin("default")
+    assert r["ok"] is True and r["state"] == "already"
+    assert pool.accounts[0].last_checkin == first_time
+    assert pool.accounts[0].last_checkin_result == "already"
+    assert pool.public_accounts()[0]["checkin_checked_today"] is True
+
+
 def test_checkin_http_401_reports_failure(tmp_path, monkeypatch):
     _FakeHttpxClient.calls = []
     monkeypatch.setattr(ap.httpx, "Client", _FakeHttpxClient)
@@ -386,6 +403,91 @@ def test_checkin_http_401_reports_failure(tmp_path, monkeypatch):
     assert pub["last_checkin_result"] == "failed"
     assert pub["checkin_checked_today"] is False
     assert "签到失败" in (pub["last_error"] or "")
+
+
+class _SeqHttpxClient:
+    """按顺序返回响应/抛异常的假 httpx.Client，用于签到重试测试。"""
+    events = []
+    calls = []
+
+    def __init__(self, *a, **kw):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def post(self, url, headers=None, json=None):
+        _SeqHttpxClient.calls.append({"url": url, "headers": headers, "json": json})
+        ev = _SeqHttpxClient.events.pop(0)
+        if isinstance(ev, Exception):
+            raise ev
+        return ev
+
+
+def test_checkin_retries_transient_connect_error(tmp_path, monkeypatch):
+    """DNS/连接抖动时像上游 http_json 一样重试 3 次，而不是一次失败就记失败。"""
+    import httpx as _httpx
+    _SeqHttpxClient.calls = []
+    _SeqHttpxClient.events = [
+        _httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known"),
+        _httpx.ConnectError("[Errno 8] nodename nor servname provided, or not known"),
+        _FakeResp(200, {"code": 0, "msg": "OK"}),
+    ]
+    monkeypatch.setattr(ap.httpx, "Client", _SeqHttpxClient)
+    monkeypatch.setattr(ap.time, "sleep", lambda s: None)
+    pool, _ = _make_pool(tmp_path, realm="cn", name="cn-session")
+    r = pool.checkin("default", trigger="scheduler")
+    assert r["ok"] is True and r["state"] == "checked"
+    assert len(_SeqHttpxClient.calls) == 3
+    assert all(c["url"] == "https://www.codebuddy.cn/v2/billing/meter/daily-checkin" for c in _SeqHttpxClient.calls)
+    assert pool.public_accounts()[0]["checkin_checked_today"] is True
+
+
+def test_checkin_network_failure_verifies_upstream_status(tmp_path, monkeypatch):
+    """请求全失败但上游状态显示今日已签 → 视为已签到，不误记失败。"""
+    import httpx as _httpx
+    _SeqHttpxClient.calls = []
+    _SeqHttpxClient.events = [
+        _httpx.ConnectError("boom"),
+        _httpx.ConnectError("boom"),
+        _httpx.ConnectError("boom"),
+        _FakeResp(200, {"code": 0, "msg": "OK", "data": {
+            "today_checked_in": True, "today_credit": 100, "streak_days": 6}}),
+    ]
+    monkeypatch.setattr(ap.httpx, "Client", _SeqHttpxClient)
+    monkeypatch.setattr(ap.time, "sleep", lambda s: None)
+    pool, _ = _make_pool(tmp_path, realm="cn", name="cn-session")
+    r = pool.checkin("default")
+    assert r["ok"] is True and r["state"] == "already"
+    assert "+100 积分" in r["msg"]
+    assert len(_SeqHttpxClient.calls) == 4
+    assert _SeqHttpxClient.calls[-1]["url"].endswith("/v2/billing/meter/checkin-activity-status")
+    assert pool.public_accounts()[0]["checkin_checked_today"] is True
+
+
+def test_scheduler_retries_once_on_transient_checkin_failure(tmp_path, monkeypatch):
+    pool, _ = _make_pool(tmp_path, realm="cn", name="cn-session")
+    hour = time.localtime().tm_hour
+    pool.save_settings({"checkin_enabled": True, "checkin_hours": [hour]})
+    calls = []
+    results = [
+        {"account_id": "default", "ok": False, "state": "failed",
+         "error": "ConnectError: [Errno 8] nodename nor servname provided, or not known"},
+        {"account_id": "default", "ok": True, "state": "checked", "code": 0, "msg": "OK"},
+    ]
+
+    def fake_checkin(acc_id, trigger="manual"):
+        calls.append((acc_id, trigger))
+        return results[len(calls) - 1]
+
+    monkeypatch.setattr(pool, "checkin", fake_checkin)
+    monkeypatch.setattr(ap.time, "sleep", lambda s: None)
+    pool._maybe_auto_checkin()
+    assert calls == [("default", "scheduler"), ("default", "scheduler")]
+    assert pool.checkin_status()["last_summary"][0]["ok"] is True
 
 
 def test_checkin_all_handles_enabled_only(tmp_path, monkeypatch):
