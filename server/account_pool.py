@@ -192,6 +192,46 @@ def is_rate_limit_error(text: str | None) -> bool:
     ))
 
 
+# 会话被上游撤销的特征串。上游用 APISIX 拦截时返回的是 HTML 错误页，
+# 真正的原因写在响应头 WWW-Authenticate 里：
+#   Bearer realm="copilot", error="invalid_token",
+#   error_description="Session has been revoked, please login again"
+# 这类错误**不是** token 过期（JWT 的 exp 还没到），而是服务端主动把登录
+# 会话踢掉了 —— 通常是同一账号在别处（官方 IDE / 另一个客户端）登录，
+# 上游的单点登录策略把旧会话挤掉。此时自动 refresh 也会失败
+# （invalid_grant: refresh token revoked），只能重新授权。
+SESSION_REVOKED_MARKERS = (
+    "session has been revoked",
+    "invalid_token",
+    "refresh token revoked",
+    "invalid_grant",
+    "session revoked",
+    "please login again",
+    "会话已被撤销",
+    "重新登录",
+)
+
+
+def is_session_revoked(text: str | None) -> bool:
+    """判断错误是否为「上游撤销了登录会话」（需要重新授权，不是过期）。"""
+    t = (text or "").lower()
+    if not t:
+        return False
+    return any(k in t for k in SESSION_REVOKED_MARKERS)
+
+
+def revoked_session_message(text: str | None = None) -> str:
+    """给用户看的可读提示：会话被撤销时告知如何恢复。"""
+    return (
+        "上游已撤销该账号的登录会话（Session has been revoked），"
+        "通常是因为同一账号在官方 CodeBuddy/WorkBuddy 客户端或其他设备上"
+        "重新登录，被上游的单点登录策略挤掉了。"
+        "请到控制台「账号」页对该账号重新授权登录（浏览器授权），"
+        "或先退出官方客户端再登录。原始错误: "
+        + (text or "")[:200]
+    )
+
+
 # ============================================================================
 # 账户余额（积分）
 # ============================================================================
@@ -384,6 +424,8 @@ class Account:
             self.usage_requests_today = 0
         self.last_error = data.get("last_error") or None
         self.last_error_at = data.get("last_error_at") or None
+        # 上游撤销了登录会话时置位：需要用户重新授权，自动 refresh 救不回来
+        self.needs_reauth = bool(data.get("needs_reauth", False))
         # 运行时（不落盘）
         self.cooldown_until = 0.0
         self.last_used_at = 0.0
@@ -407,6 +449,7 @@ class Account:
             "usage_requests_today": self.usage_requests_today,
             "last_error": self.last_error,
             "last_error_at": self.last_error_at,
+            "needs_reauth": self.needs_reauth,
         }
 
 
@@ -738,6 +781,7 @@ class AccountPool:
             "in_cooldown": cooldown > 0,
             "last_error": acc.last_error,
             "last_error_at": acc.last_error_at,
+            "needs_reauth": acc.needs_reauth,
             "last_checkin": acc.last_checkin,
             "last_checkin_result": acc.last_checkin_result,
             "last_checkin_detail": acc.last_checkin_detail,
@@ -848,6 +892,8 @@ class AccountPool:
                 target.enabled = True
                 target.last_error = None
                 target.last_error_at = None
+                # 重新授权成功 → 会话已恢复，清掉「需重新授权」标记
+                target.needs_reauth = False
                 self._save()
                 return self.public_account(target)
             acc_id = hashlib.sha1(f"{self.realm}:{uid or token[:40]}".encode()).hexdigest()[:8]
@@ -1066,6 +1112,10 @@ class AccountPool:
             if acc.cooldown_until:
                 acc.cooldown_until = 0.0
                 changed = True
+            # 请求成功说明会话已恢复可用（用户重新授权过），清掉需重新授权标记
+            if acc.needs_reauth:
+                acc.needs_reauth = False
+                changed = True
             if changed:
                 self._save(force=False)
 
@@ -1090,6 +1140,32 @@ class AccountPool:
             acc.last_error = str(text or "")[:500]
             acc.last_error_at = _now_iso()
             self._save(force=False)
+
+    def note_session_revoked(self, acc_id: str, text: str | None = None) -> None:
+        """记录「上游撤销了登录会话」，并把账号标记为需要重新授权。
+
+        这类错误（Session has been revoked / invalid_grant: refresh token revoked）
+        无法靠自动 refresh 恢复——上游已把该账号的会话连同 refresh token 一起
+        作废，必须让用户重新走一次浏览器授权。
+        """
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return
+            acc.needs_reauth = True
+            acc.last_error = revoked_session_message(text)
+            acc.last_error_at = _now_iso()
+            self._save(force=False)
+
+    def clear_needs_reauth(self, acc_id: str) -> None:
+        """重新授权成功后清除标记。"""
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return
+            if acc.needs_reauth:
+                acc.needs_reauth = False
+                self._save(force=False)
 
     def record_usage(self, acc_id: str, usage: dict[str, Any] | None) -> None:
         if not isinstance(usage, dict):
@@ -1128,13 +1204,25 @@ class AccountPool:
                                        status_code=503, error_type="no_account")
             allowed: list[Account] = []
             blocked: list[tuple[Account, str]] = []
+            revoked: list[Account] = []
             for acc in enabled:
+                if acc.needs_reauth:
+                    # 上游已撤销该账号会话，自动 refresh 也救不回来。
+                    # 先跳过，让多账号池用别的账号顶上；全都这样才报错。
+                    revoked.append(acc)
+                    continue
                 reason = self.blocked_reason(acc)
                 if reason:
                     blocked.append((acc, reason))
                 else:
                     allowed.append(acc)
             if not allowed:
+                if revoked and len(revoked) == len(enabled):
+                    raise AccountPoolError(
+                        revoked_session_message(
+                            "所有账号的登录会话都已被上游撤销（Session has been revoked）"),
+                        status_code=401, error_type="session_revoked",
+                        extra={"needs_reauth": True})
                 if len(blocked) == len(enabled):
                     raise AccountPoolError(
                         "所有账号均已达到自定义每日额度上限（Bridge Limit），"

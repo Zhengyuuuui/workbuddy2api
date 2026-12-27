@@ -828,6 +828,7 @@
   function accountStatusChips(a) {
     const chips = [];
     if (!a.enabled) chips.push(`<span class="chip">已停用</span>`);
+    else if (a.needs_reauth) chips.push(`<span class="chip bad">需重新授权</span>`);
     else if (a.blocked) chips.push(`<span class="chip warn">达每日上限</span>`);
     else if (a.in_cooldown) chips.push(`<span class="chip warn">冷却 ${Math.ceil(a.cooldown_remaining_seconds)}s</span>`);
     else if (a.client_loaded === false || !a.has_access_token) chips.push(`<span class="chip bad">无凭证</span>`);
@@ -921,6 +922,7 @@
             <div class="acc-sub">${esc(a.nickname || a.uid || a.id)} · <span class="mono">${esc(a.session_file || "")}</span></div>
           </div>
           <div class="acc-actions">
+            ${a.needs_reauth ? `<button class="btn sm primary" data-act="reauth" data-id="${esc(a.id)}" data-realm="${esc(realm)}" title="重新授权登录该账号">重新授权</button>` : ""}
             <button class="btn sm" data-act="checkin" data-id="${esc(a.id)}" data-realm="${esc(realm)}" title="立即签到">签到</button>
             <button class="btn sm" data-act="edit" data-id="${esc(a.id)}" data-realm="${esc(realm)}">编辑</button>
             <button class="btn sm danger" data-act="delete" data-id="${esc(a.id)}" data-realm="${esc(realm)}">删除</button>
@@ -959,6 +961,11 @@
           ${limitLine("Token 上限", a.usage.tokens_today, a.daily_token_limit, "tok")}
           ${limitLine("请求上限", a.usage.requests_today, a.daily_request_limit, "req")}
         </div>
+        ${a.needs_reauth ? `<div class="acc-err" style="border-color:var(--bad)">
+          <b>登录会话已被上游撤销，需要重新授权。</b><br>
+          常见原因：同一账号在官方 CodeBuddy / WorkBuddy 客户端或其他设备上重新登录，
+          被上游单点登录策略挤掉。请先退出官方客户端，再点「重新授权」重新登录本账号。
+        </div>` : ""}
         ${a.last_error ? `<div class="acc-err">${esc(a.last_error)}</div>` : ""}
       </div>`;
     }).join("");
@@ -991,6 +998,11 @@
         await loadAccounts(); await loadOverview(false);
       } catch (err) { toast(`签到请求失败：${err.message}`, "bad"); }
       finally { btn.disabled = false; btn.textContent = "签到"; }
+      return;
+    }
+    if (act === "reauth") {
+      // 会话被上游撤销 → 走一次浏览器授权登录；同一 uid 会覆盖原账号的 session
+      openReauthModal(realm);
       return;
     }
   });
@@ -1048,6 +1060,17 @@
   }
   $("#btnAddAccount").addEventListener("click", openAddModal);
   $("#btnQuickAdd").addEventListener("click", openAddModal);
+
+  // 「重新授权」：打开添加弹窗并直接进入登录流程（同一 uid 会更新原账号）
+  function openReauthModal(realm) {
+    $("#addModal").classList.add("open");
+    resetLoginUI();
+    paintAddRealm(realm);
+    $$("#addSeg button").forEach(x => x.classList.toggle("active", x.dataset.mode === "login"));
+    $("#addLoginPane").style.display = "";
+    $("#addPastePane").style.display = "none";
+    setTimeout(() => $("#btnStartLogin").click(), 60);
+  }
   $$("#addSeg button").forEach(b => b.addEventListener("click", () => {
     $$("#addSeg button").forEach(x => x.classList.toggle("active", x === b));
     $("#addLoginPane").style.display = b.dataset.mode === "login" ? "" : "none";

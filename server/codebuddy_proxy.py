@@ -57,6 +57,8 @@ from account_pool import (
     AccountPoolError,
     fetch_credits_for_client,
     is_rate_limit_error,
+    is_session_revoked,
+    revoked_session_message,
 )
 
 # 尝试导入高级功能模块（可选）
@@ -2302,6 +2304,23 @@ async def stream_upstream(
                     if account is not None:
                         state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
                     state.breaker_note_5xx(endpoint, model)
+                elif resp.status_code == 401 and account is not None:
+                    # 401 细分：会话被上游撤销 ≠ token 过期。
+                    # 真正原因在 WWW-Authenticate 头：
+                    #   error="invalid_token",
+                    #   error_description="Session has been revoked, please login again"
+                    # 这种情况自动 refresh 救不回来（refresh token 也被作废），
+                    # 但多账号池可以换一个账号继续服务。
+                    revoked_hint = (resp.headers.get("www-authenticate") or "")
+                    probe = f"{revoked_hint} {error_text}"
+                    if is_session_revoked(probe):
+                        state.pool.note_session_revoked(account.id, probe)
+                        error_message = revoked_session_message(probe)
+                        diagnostic("upstream_session_revoked", protocol=protocol,
+                                   account_id=account.id)
+                    else:
+                        state.pool.note_error(account.id, f"HTTP 401: {revoked_hint or error_text[:200]}")
+                        error_message = f"Upstream API error (HTTP 401): {error_text[:200]}"
                 elif account is not None:
                     state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
 
@@ -2309,8 +2328,11 @@ async def stream_upstream(
                     status=resp.status_code,
                     detail=error_text[:500])
 
-                # 首包前可重试错误：换下一个账号再试
-                if failover is not None and (rate_limited or resp.status_code >= 500):
+                # 首包前可重试错误：换下一个账号再试。
+                # 401 且会话被撤销时也要换号——被撤销的只是这一个账号的会话。
+                session_revoked = resp.status_code == 401 and is_session_revoked(
+                    f"{resp.headers.get('www-authenticate') or ''} {error_text}")
+                if failover is not None and (rate_limited or resp.status_code >= 500 or session_revoked):
                     f_state = failover.get("state") or state
                     tried = failover.get("tried_accounts")
                     f_pool = getattr(f_state, "pool", None)
@@ -2338,7 +2360,8 @@ async def stream_upstream(
                             continue
 
                 # 没有可用备用账号：按协议返回结构化错误
-                error_message = f"Upstream API error (HTTP {resp.status_code}): {error_text[:200]}"
+                if not session_revoked:
+                    error_message = f"Upstream API error (HTTP {resp.status_code}): {error_text[:200]}"
                 if protocol == "responses":
                     error_event = {
                         "type": "error",
@@ -2366,14 +2389,16 @@ async def stream_upstream(
                 else:
                     error_chunk = {
                         "error": {
-                            "message": f"Upstream API error (HTTP {resp.status_code})",
-                            "type": "upstream_error",
+                            "message": error_message,
+                            "type": "session_revoked" if session_revoked else "upstream_error",
                             "code": resp.status_code,
                             "details": error_text[:500],
                         }
                     }
                     if retry_after is not None:
                         error_chunk["error"]["retry_after"] = retry_after
+                    if session_revoked:
+                        error_chunk["error"]["needs_reauth"] = True
                     yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n".encode()
                 return
 
@@ -2822,6 +2847,25 @@ async def collect_upstream(
                         if account is not None:
                             state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
                         state.breaker_note_5xx(endpoint, model)
+                    elif resp.status_code == 401 and account is not None:
+                        # 401 细分：上游撤销了会话（不是 token 过期，也不是限频）。
+                        # 上游用 APISIX 拦截，正文是 HTML 错误页，真正原因在
+                        # WWW-Authenticate 头里：
+                        #   error="invalid_token",
+                        #   error_description="Session has been revoked, please login again"
+                        # 这种必须标记账号「需要重新授权」——自动 refresh 会失败
+                        # （invalid_grant: refresh token revoked），只能用户重新登录。
+                        revoked_hint = (resp.headers.get("www-authenticate") or "")
+                        probe = f"{revoked_hint} {error_text}"
+                        if is_session_revoked(probe):
+                            state.pool.note_session_revoked(account.id, probe)
+                            raise HTTPException(status_code=401, detail={"error": {
+                                "message": revoked_session_message(probe),
+                                "type": "session_revoked",
+                                "code": 401,
+                                "needs_reauth": True,
+                            }})
+                        state.pool.note_error(account.id, f"HTTP 401: {revoked_hint or error_text[:200]}")
                     elif account is not None:
                         state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
                     raise HTTPException(
@@ -3170,10 +3214,11 @@ _LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] ([^
 
 
 def _pool_error(exc: AccountPoolError) -> HTTPException:
-    return HTTPException(
-        status_code=exc.status_code,
-        detail={"error": {"message": str(exc), "type": exc.error_type}},
-    )
+    detail: dict[str, Any] = {"message": str(exc), "type": exc.error_type}
+    # session_revoked：上游撤销了登录会话，客户端需要重新授权才能恢复
+    if exc.extra.get("needs_reauth"):
+        detail["needs_reauth"] = True
+    return HTTPException(status_code=exc.status_code, detail={"error": detail})
 
 
 @app.get("/", response_class=HTMLResponse)
