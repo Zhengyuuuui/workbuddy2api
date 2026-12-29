@@ -710,31 +710,62 @@ class AccountPool:
                 pass
 
     @staticmethod
-    def _main_session_is_newer(client: Any, acc: Account) -> bool:
+    def _session_issued_at(session: dict[str, Any] | None) -> int:
+        """取一份凭证的**签发时间**（epoch 秒），取不到返回 0。
+
+        来源优先级：
+          1. refreshToken 的 JWT `iat` claim —— 最可靠，每份凭证都有；
+          2. `lastRefreshTime`（我们落盘的毫秒时间戳）；
+          3. accessToken 的 JWT `iat` claim。
+
+        ## 为什么必须按签发时间比，而不是「两份 RT 是否不同」
+
+        曾经用「RT 不同 ⇒ 主 session 更新鲜」当判据，这是**错的**：主 session
+        文件可能是**上一份**陈旧拷贝（比如几个月前登录的），号池里那份才是
+        用户刚刚重新登录写下的新凭证。此时「RT 不同」成立，但方向恰好相反 →
+        把**旧的死凭证**覆盖回号池 → 刚登录好的账号立刻又 401。
+
+        只有**签发时间**能无歧义地表达「哪份更晚」。
+        """
+        sess = session or {}
+        auth = sess.get("auth") or {}
+        rt_iat = _jwt_claims(auth.get("refreshToken")).get("iat")
+        if isinstance(rt_iat, (int, float)) and not isinstance(rt_iat, bool):
+            return int(rt_iat)
+        last = auth.get("lastRefreshTime")
+        if isinstance(last, (int, float)) and not isinstance(last, bool) and last > 0:
+            # 毫秒 → 秒
+            return int(last / 1000)
+        at_iat = _jwt_claims(auth.get("accessToken")).get("iat")
+        if isinstance(at_iat, (int, float)) and not isinstance(at_iat, bool):
+            return int(at_iat)
+        return 0
+
+    @classmethod
+    def _main_session_is_newer(cls, client: Any, acc: Account) -> bool:
         """判断主 session 的凭证是否比号池里那份**更新鲜**。
 
         ## 为什么需要这个判据
 
         主 session 文件与号池 session 文件可能是「同一个账号的两次登录」：
-        用户用 `--login` 重新授权后，**新的** refreshToken 写进了主 session
-        文件，而号池里那份的 RT 早已被上游作废。
+        用户重新授权后，**新的** refreshToken 写进了其中一个文件，而另一个
+        文件里那份的 RT 早已被上游作废。
 
         这时若无条件把主 client 重定向到号池文件，等于**丢掉刚拿到的活凭证**
         换回一份死的 —— 账号立刻又 401。
 
-        判据：两份 refreshToken 不同时，认为主 session 更新鲜（重新登录过的
-        必然换了 RT；同一份 RT 则说明只是同一状态的两次拷贝）。
+        判据：比较两份凭证的**签发时间**（见 `_session_issued_at`）。
+        主 session 更晚 → 它才是活的那份，写回号池文件（以新覆盖旧）。
 
-        拿不到可比信息（两边 RT 相同或都为空）→ 返回 False（保守：直接重定向，
+        拿不到可比信息（签发时间都取不到）→ 返回 False（保守：直接重定向，
         保持「单一凭证源」这个首要目标）。
         """
-        sess = getattr(client, "session", None) or {}
-        main_rt = ((sess.get("auth") or {}).get("refreshToken") or "")
-        pool_sess = (getattr(acc.client, "session", None) or {}) if acc.client else {}
-        pool_rt = ((pool_sess.get("auth") or {}).get("refreshToken") or "")
-        if not main_rt or not pool_rt:
+        main_at = cls._session_issued_at(getattr(client, "session", None) or {})
+        pool_at = cls._session_issued_at(
+            (getattr(acc.client, "session", None) or {}) if acc.client else {})
+        if not main_at or not pool_at:
             return False
-        return main_rt != pool_rt
+        return main_at > pool_at
 
     # ------------------------------------------------------------------ 持久化
 

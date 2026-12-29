@@ -444,14 +444,28 @@ def test_default_client_is_repointed_to_pool_session(tmp_path):
     assert main_client.session.get("account", {}).get("uid") == uid
 
 
-def test_fresh_relogin_in_main_session_wins_over_stale_pool(tmp_path):
-    """重新登录过（主 session RT 更新）时，**不能**被号池的旧 RT 覆盖。
+def _make_jwt(iat: int, jti: str = "x") -> str:
+    """造一个带 iat claim 的假 JWT（只用于测签发时间比较）。"""
+    import base64
 
-    ## 反例为什么致命
+    def seg(obj):
+        raw = json.dumps(obj).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
-    用户用 `--login` 重新授权 → 新的、活的 RT 写进主 session 文件；号池里
-    那份的 RT 早被上游作废。若无条件把主 client 重定向到号池文件，等于把
-    **刚拿到的活凭证丢掉**换回死的 —— 账号立刻又 401，「重新授权了还是不行」。
+    return f"{seg({'alg': 'none'})}.{seg({'iat': iat, 'jti': jti})}.sig"
+
+
+def test_stale_main_session_must_not_overwrite_fresh_pool(tmp_path):
+    """**主 session 陈旧**时，不能把它的旧凭证覆盖回号池。
+
+    ## 这是踩过的真实坑
+
+    用户在控制台重新授权 → 新的、活的 RT 写进**号池**文件；而主 session
+    文件还是几个月前的老拷贝。此时两份 RT「不同」→ 若用「RT 不同 ⇒ 主 session
+    更新鲜」当判据，方向恰好相反 → 把**旧的死凭证**覆盖回号池 → 刚登录好的
+    账号立刻又掉登录（实测就是这个现象）。
+
+    正确判据是**签发时间**（RT 的 iat claim）：主 session 更旧 → 不覆盖。
     """
     import account_pool
 
@@ -459,13 +473,16 @@ def test_fresh_relogin_in_main_session_wins_over_stale_pool(tmp_path):
     pool_sess = tmp_path / "pool" / "9ff304df.json"
     main_sess = tmp_path / "main.json"
     pool_sess.parent.mkdir(parents=True, exist_ok=True)
+    # 号池 = 刚登录的新凭证（iat 较大）；主 session = 陈旧拷贝（iat 较小）
     pool_sess.write_text(json.dumps({
-        "auth": {"accessToken": "at-old", "refreshToken": "rt-dead",
+        "auth": {"accessToken": _make_jwt(2000, "new-at"),
+                 "refreshToken": _make_jwt(2000, "new-rt"),
                  "domain": "www.codebuddy.cn"},
         "account": {"uid": uid, "nickname": "n"},
     }), encoding="utf-8")
     main_sess.write_text(json.dumps({
-        "auth": {"accessToken": "at-new", "refreshToken": "rt-fresh",
+        "auth": {"accessToken": _make_jwt(1000, "old-at"),
+                 "refreshToken": _make_jwt(1000, "old-rt"),
                  "domain": "www.codebuddy.cn"},
         "account": {"uid": uid, "nickname": "n"},
     }), encoding="utf-8")
@@ -485,13 +502,58 @@ def test_fresh_relogin_in_main_session_wins_over_stale_pool(tmp_path):
         main_client, accounts_file=accounts_file)
 
     assert len(pool.accounts) == 1
-    # 主 client 应被重定向到号池文件（单一凭证源）
+    # 主 client 仍应重定向到号池文件（单一凭证源）
     assert str(main_client.session_file) == str(pool_sess)
-    # 但凭证必须是**新的**那份，不能被旧的死 RT 覆盖
+    # 但号池里的**新凭证必须保住** —— 不能被主 session 的旧凭证覆盖
     saved = json.loads(pool_sess.read_text())
-    assert saved["auth"]["refreshToken"] == "rt-fresh", (
+    assert saved["auth"]["refreshToken"] == _make_jwt(2000, "new-rt"), (
+        "号池里的新凭证不得被主 session 的陈旧凭证覆盖")
+    assert saved["auth"]["accessToken"] == _make_jwt(2000, "new-at")
+
+
+def test_fresh_main_session_wins_over_stale_pool(tmp_path):
+    """**主 session 更新**时（重新登录写进主文件），它要覆盖号池的旧凭证。
+
+    与上一个测试互为镜像：两个方向都要对。
+    """
+    import account_pool
+
+    uid = "uid-shared"
+    pool_sess = tmp_path / "pool" / "9ff304df.json"
+    main_sess = tmp_path / "main.json"
+    pool_sess.parent.mkdir(parents=True, exist_ok=True)
+    # 号池 = 陈旧（iat 小）；主 session = 刚登录（iat 大）
+    pool_sess.write_text(json.dumps({
+        "auth": {"accessToken": _make_jwt(1000, "old-at"),
+                 "refreshToken": _make_jwt(1000, "old-rt"),
+                 "domain": "www.codebuddy.cn"},
+        "account": {"uid": uid, "nickname": "n"},
+    }), encoding="utf-8")
+    main_sess.write_text(json.dumps({
+        "auth": {"accessToken": _make_jwt(2000, "new-at"),
+                 "refreshToken": _make_jwt(2000, "new-rt"),
+                 "domain": "www.codebuddy.cn"},
+        "account": {"uid": uid, "nickname": "n"},
+    }), encoding="utf-8")
+
+    accounts_file = tmp_path / "accounts.json"
+    accounts_file.write_text(json.dumps({
+        "settings": {},
+        "accounts": [{
+            "id": "9ff304df", "label": "pooled",
+            "session_file": str(pool_sess), "enabled": True,
+        }],
+    }), encoding="utf-8")
+
+    main_client = codebuddy_client_demo.CodeBuddyClient(
+        "https://copilot.tencent.com", session_file=main_sess)
+    pool = account_pool.AccountPool.for_client(
+        main_client, accounts_file=accounts_file)
+
+    saved = json.loads(pool_sess.read_text())
+    assert saved["auth"]["refreshToken"] == _make_jwt(2000, "new-rt"), (
         "主 session 是重新登录后的新凭证，必须覆盖号池里的旧 RT")
-    assert saved["auth"]["accessToken"] == "at-new"
+    assert saved["auth"]["accessToken"] == _make_jwt(2000, "new-at")
 
 
 def test_refresh_writes_expiry_metadata(tmp_path):
