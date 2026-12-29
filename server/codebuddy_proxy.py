@@ -56,7 +56,9 @@ from device_identity import session_id_header_value
 from account_pool import (
     AccountPool,
     AccountPoolError,
+    account_banned_message,
     fetch_credits_for_client,
+    is_account_banned,
     is_rate_limit_error,
     is_session_revoked,
     revoked_session_message,
@@ -2191,7 +2193,20 @@ async def forward_chat(
                                                    client=client, account=account)
             except HTTPException as exc:
                 msg = _http_exception_message(exc)
-                if is_rate_limit_error(msg) and len(tried_accounts) < max(1, len(state.pool.accounts)):
+                # 可换号重试的三类：
+                #   * 上游限频（6004/429）
+                #   * 账号被封（403 + code 11140）—— collect_upstream 里已把它
+                #     统一转成 429 + type=account_banned
+                #   * 会话被撤销（401 + Session has been revoked）
+                retry_with_other_account = (
+                    is_rate_limit_error(msg)
+                    or is_account_banned(msg)
+                    or is_session_revoked(msg)
+                    or (isinstance(exc.detail, dict)
+                        and (exc.detail.get("error") or {}).get("type")
+                        in ("account_banned", "session_revoked"))
+                )
+                if retry_with_other_account and len(tried_accounts) < max(1, len(state.pool.accounts)):
                     nxt = await asyncio.to_thread(
                         state.pool.acquire_excluding, tried_accounts, conv_id=conv_id, model=model)
                     if nxt is not None:
@@ -2368,6 +2383,30 @@ async def stream_upstream(
                     else:
                         state.pool.note_error(account.id, f"HTTP 401: {revoked_hint or error_text[:200]}")
                         error_message = f"Upstream API error (HTTP 401): {error_text[:200]}"
+                elif resp.status_code == 403 and account is not None:
+                    # 403 + code 11140 = **账号被上游风控封禁**（不是请求问题）。
+                    #
+                    #   {"code":11140,"msg":"request illegal",
+                    #    "displayMsg":{"zh":"账号存在异常行为，已被限制使用"}}
+                    #
+                    # 这类错误换请求没用、换模型没用，只有**换账号**有用。
+                    # 线上事故（2026-12-29 12:14）：Globe 号池里 45cd4be4 被封、
+                    # default 正常，但因为 403 不在 failover 触发条件里，
+                    # 连发 8 次全部 403 —— 健康账号被白白浪费。
+                    #
+                    # 注意：11128（模型不存在 / 请求体不合法）也会带
+                    # "request illegal" 措辞，但那是**请求级**错误，换账号
+                    # 只会同样失败 —— 所以必须用 is_account_banned 精确判定，
+                    # 不能只看 403 或只看 "request illegal"。
+                    if is_account_banned(error_text):
+                        state.pool.note_account_banned(account.id, error_text)
+                        diagnostic("upstream_account_banned", protocol=protocol,
+                                   account_id=account.id)
+                        error_message = account_banned_message(error_text)
+                    else:
+                        state.pool.note_error(
+                            account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
+                        error_message = f"Upstream API error (HTTP {resp.status_code}): {error_text[:200]}"
                 elif account is not None:
                     state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
 
@@ -2377,9 +2416,12 @@ async def stream_upstream(
 
                 # 首包前可重试错误：换下一个账号再试。
                 # 401 且会话被撤销时也要换号——被撤销的只是这一个账号的会话。
+                # 403 且账号被封（11140）时同样要换号——被封的只是这一个账号。
                 session_revoked = resp.status_code == 401 and is_session_revoked(
                     f"{resp.headers.get('www-authenticate') or ''} {error_text}")
-                if failover is not None and (rate_limited or resp.status_code >= 500 or session_revoked):
+                account_banned = resp.status_code == 403 and is_account_banned(error_text)
+                if failover is not None and (rate_limited or resp.status_code >= 500
+                                            or session_revoked or account_banned):
                     f_state = failover.get("state") or state
                     tried = failover.get("tried_accounts")
                     f_pool = getattr(f_state, "pool", None)
@@ -2925,6 +2967,22 @@ async def collect_upstream(
                                 "needs_reauth": bool(dead),
                             }})
                         state.pool.note_error(account.id, f"HTTP 401: {revoked_hint or error_text[:200]}")
+                    elif resp.status_code == 403 and account is not None:
+                        # 403 + code 11140 = 账号被上游风控封禁（账号级，非请求级）。
+                        # 换请求/换模型都没用，只有换账号有用 —— 所以抛 429 让
+                        # forward_chat 的 failover 逻辑换号（和限频同一条路径）。
+                        if is_account_banned(error_text):
+                            state.pool.note_account_banned(account.id, error_text)
+                            diagnostic("upstream_account_banned", protocol=protocol,
+                                       account_id=account.id)
+                            raise HTTPException(status_code=429, detail={"error": {
+                                "message": account_banned_message(error_text),
+                                "type": "account_banned",
+                                "code": 403,
+                                "retryable": True,
+                            }})
+                        state.pool.note_error(
+                            account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
                     elif account is not None:
                         state.pool.note_error(account.id, f"HTTP {resp.status_code}: {error_text[:200]}")
                     raise HTTPException(

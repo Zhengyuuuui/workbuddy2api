@@ -252,6 +252,79 @@ def revoked_session_message(text: str | None = None) -> str:
 
 
 # ============================================================================
+# 账号被上游风控封禁（HTTP 403 / code 11140）
+# ============================================================================
+#
+# 线上事故（2026-12-29 12:14）：Globe 号池的 45cd4be4 账号被上游封禁，chat 返回
+#
+#   HTTP 403
+#   {"code":11140,"msg":"request illegal",
+#    "displayMsg":{"zh":"账号存在异常行为，已被限制使用"},
+#    "displayTips":{"zh":"系统检测到该账号存在异常使用行为，如需申诉请提交反馈"}}
+#
+# 另一个账号完全正常。我们的问题不在于「有一个号被封」（上游行为，改不了），
+# 而在于 gateway **不把它当回事**：
+#
+#   1. 403 不在 failover 触发条件里 → 请求直接失败，健康的备用账号白白浪费。
+#      实测连发 8 次，8 次全 403。
+#   2. 封禁账号没有冷却，仍留在轮询池里被反复选中。
+#   3. 会话粘性把 conv_id 钉死在坏账号上。
+#
+# ⚠️ 关键：不能把**请求级**错误误判成账号封禁，否则好账号会被无谓拉黑：
+#   * 11102「model not found」= 模型名不对，换账号也没用
+#   * 11128「first message is not system prompt」= 请求体不合法
+#   * 11128 / 11101「request illegal」= 上游对请求本身的拒绝（措辞与封禁一样）
+#
+# 所以判定必须同时看**错误码**和**明确措辞**，不能只看 "request illegal"。
+
+# 账号级封禁的特征码。上游用 code 11140 表达「账号因异常行为被限制」。
+ACCOUNT_BANNED_CODES = (
+    "11140",
+)
+
+# 账号级封禁的明确措辞（这些措辞只出现在账号封禁场景，不会用于请求级错误）。
+ACCOUNT_BANNED_MARKERS = (
+    "account has been restricted",
+    "restricted due to unusual activity",
+    "账号存在异常行为",
+    "已被限制使用",
+    "帳號存在異常行為",
+    "已被限制",
+    "submit feedback to appeal",
+    "如需申诉请提交反馈",
+    "detected unusual activity on this account",
+)
+
+
+def is_account_banned(text: str | None) -> bool:
+    """判断错误是否为「账号被上游风控封禁」（需要换号，不是请求问题）。
+
+    只在**明确**指向账号时才返回 True：命中错误码 11140，或命中账号封禁
+    专属措辞。像 11102（模型不存在）、11128（请求体不合法）这类请求级错误
+    必须返回 False —— 否则好账号会被无辜拉黑、整个号池逐渐饿死。
+    """
+    t = (text or "").lower()
+    if not t:
+        return False
+    for code in ACCOUNT_BANNED_CODES:
+        # 用 code 字段匹配，避免把无关数字误判（如 requestId 里的 11140）
+        if f'"code":{code}' in t or f'"code": {code}' in t or f'code:{code}' in t:
+            return True
+    return any(k in t for k in ACCOUNT_BANNED_MARKERS)
+
+
+def account_banned_message(text: str | None = None) -> str:
+    """给用户看的可读提示：账号被上游风控限制。"""
+    return (
+        "该账号被上游限制使用（Your account has been restricted due to unusual "
+        "activity / code 11140），属于账号级封禁，重试无用。"
+        "该账号已被自动冷却并从轮询池中移出，请改用其他账号，"
+        "或按上游提示提交申诉。原始错误: "
+        + (text or "")[:200]
+    )
+
+
+# ============================================================================
 # 账户余额（积分）
 # ============================================================================
 
@@ -1444,6 +1517,45 @@ class AccountPool:
             acc.last_error_at = _now_iso()
             self._save(force=False)
 
+    # 被上游封禁账号的冷却时长。
+    #
+    # 封禁不是抖动，短时间内重试只会继续撞墙，还会白白消耗号池容量。
+    # 但也不能永久拉黑 —— 上游封禁有时会在几小时后自动解除，所以给一个
+    # 较长的冷却（6 小时），到期自动回到池里再试。
+    ACCOUNT_BANNED_COOLDOWN_S = 6 * 3600
+
+    def note_account_banned(self, acc_id: str, text: str | None = None) -> bool:
+        """记录一次「账号被上游风控封禁」，把该账号冷却并移出轮询。
+
+        与 `note_session_revoked` 的区别（很重要）：
+
+          * **会话撤销**（401 + Session has been revoked）= 凭证死了，
+            需要用户重新授权 → 标记 `needs_reauth`。
+          * **账号封禁**（403 + code 11140）= 凭证是好的，但这个账号被上游
+            限制使用 → 凭证本身**不需要**重新授权，只需把这个号挪出池子，
+            让号池里其他账号顶上。
+
+        所以这里**不动** `needs_reauth` / `auth_fail_count` —— 否则控制台会
+        误导用户去重新授权一个根本不需要授权的账号。
+
+        返回 True 表示「该账号已被判定封禁」。
+        """
+        with self._lock:
+            acc = self._find(acc_id)
+            if acc is None:
+                return False
+            acc.cooldown_until = max(
+                acc.cooldown_until, time.time() + self.ACCOUNT_BANNED_COOLDOWN_S)
+            acc.last_error = account_banned_message(text)
+            acc.last_error_at = _now_iso()
+            # 封禁的账号不该继续占着会话粘性，否则同一个 conv_id 会一直被
+            # 钉在这个坏账号上（哪怕它已被冷却）。
+            if acc_id in self._affinity.values():
+                self._affinity = {k: v for k, v in self._affinity.items()
+                                  if v != acc_id}
+            self._save(force=False)
+            return True
+
     def note_session_revoked(self, acc_id: str, text: str | None = None) -> bool:
         """记录一次「上游撤销了登录会话」，累计连续失败次数。
 
@@ -1568,13 +1680,18 @@ class AccountPool:
             # 有新鲜账号就只用新鲜的；全部冷却时按最早解冷却的顺序尝试（不做保守拦截）
             order = fresh + cooling if fresh else cooling
             # 会话粘性：优先该会话上次使用的账号
+            #
+            # ⚠️ 只有**新鲜**（未冷却）账号才配享有粘性优先权。原因：
+            # 账号被封（code 11140）后会进入冷却，但如果这里仍允许它抢到
+            # 第一顺位，那冷却就形同虚设 —— 实测 8 次请求全部打到被封账号。
+            # 只有当池里**一个**新鲜账号都没有时，才退而使用最早解冷却的账号。
             aff_id = self._affinity.get(conv_id) if conv_id else None
             if aff_id:
                 aff = next((a for a in order if a.id == aff_id), None)
-                if aff is not None:
+                if aff is not None and (aff in fresh or not fresh):
                     order = [aff] + [a for a in order if a.id != aff_id]
                 else:
-                    # 粘性账号不在名单里：对 fresh 轮询
+                    # 粘性账号不在名单里（或已被冷却）：对 fresh 轮询
                     if fresh:
                         idx = self._rr % len(fresh)
                         self._rr += 1
