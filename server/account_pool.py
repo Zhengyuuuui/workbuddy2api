@@ -35,6 +35,9 @@ from typing import Any, Callable
 
 import httpx
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from device_identity import billing_device_headers  # noqa: E402
+
 # ============================================================================
 # 区域配置
 # ============================================================================
@@ -426,6 +429,12 @@ class Account:
         self.last_error_at = data.get("last_error_at") or None
         # 上游撤销了登录会话时置位：需要用户重新授权，自动 refresh 救不回来
         self.needs_reauth = bool(data.get("needs_reauth", False))
+        # 连续授权失败次数（401 / 会话撤销）。单次可能只是网关抖动或 token
+        # 轮换竞态，**不能一次就永久杀号** —— 连续 N 次才判定凭证真死。
+        try:
+            self.auth_fail_count = max(0, int(data.get("auth_fail_count") or 0))
+        except (TypeError, ValueError):
+            self.auth_fail_count = 0
         # 运行时（不落盘）
         self.cooldown_until = 0.0
         self.last_used_at = 0.0
@@ -450,6 +459,7 @@ class Account:
             "last_error": self.last_error,
             "last_error_at": self.last_error_at,
             "needs_reauth": self.needs_reauth,
+            "auth_fail_count": self.auth_fail_count,
         }
 
 
@@ -467,6 +477,13 @@ class AccountPoolError(RuntimeError):
 # ============================================================================
 
 class AccountPool:
+    # 连续授权失败（401 / 会话撤销）达多少次才判定凭证真死。
+    #
+    # 单次 401 不能直接杀号：可能只是网关抖动或 token 轮换竞态，一次误判
+    # 就是永久出池。社区实现用同一套连续计数处理「12153 session dead」与
+    # 「无 12153 的纯 401」，阈值取 2。
+    AUTH_FAIL_THRESHOLD = 2
+
     def __init__(
         self,
         *,
@@ -487,6 +504,9 @@ class AccountPool:
         self.settings: dict[str, Any] = {
             "checkin_enabled": True,
             "checkin_hours": [9, 21],
+            # 保活刷新开关。默认开：refreshToken 是一次性的，长期不轮换会
+            # 自行过期 / 被上游作废，届时账号只能人工重新登录。
+            "keepalive_enabled": True,
         }
         self._lock = threading.RLock()
         self._checkin_lock = threading.Lock()
@@ -498,6 +518,8 @@ class AccountPool:
         self._stop_event = threading.Event()
         self._last_scheduler_run: str | None = None
         self._last_scheduler_summary: list[dict[str, Any]] | None = None
+        self._last_keepalive_run: str | None = None
+        self._last_keepalive_summary: list[dict[str, Any]] | None = None
         self._credits_cache: dict[str, dict[str, Any]] = {}
         self._credits_fetched_at: float = 0.0
         self._credits_generation: int = 0
@@ -562,6 +584,8 @@ class AccountPool:
         if isinstance(settings, dict):
             if "checkin_enabled" in settings:
                 self.settings["checkin_enabled"] = bool(settings.get("checkin_enabled"))
+            if "keepalive_enabled" in settings:
+                self.settings["keepalive_enabled"] = bool(settings.get("keepalive_enabled"))
             hours = settings.get("checkin_hours")
             if isinstance(hours, list):
                 clean = sorted({int(h) for h in hours if isinstance(h, int) and 0 <= h <= 23})
@@ -614,8 +638,38 @@ class AccountPool:
         legacy_uid = _uid_of(client)
         # 同一 uid 已在号池里（例如重新登录后保存成独立账号），不要再用旧的
         # --session-file 重复导入一个 default 账号。
-        if legacy_uid and any(_uid_of(a.client) == legacy_uid for a in self.accounts):
-            return
+        #
+        # ⚠️ 但这里不能只是「跳过」——主 session 文件与号池 session 文件是
+        # **两份独立文件**，却持有**同一个 refreshToken**。而 refreshToken
+        # 是一次性的：任一处刷新都会轮换出新的 RT，另一份立刻作废 →
+        # 两边互相把对方的凭证作废，账号恒 401（12153）。
+        #
+        # 正确处置：把主 client 重定向到号池账号的那个 session 文件，让两者
+        # **共用同一份凭证**（单一凭证源）。这样：
+        #   * refresh 单飞（按 uid 加锁）覆盖两者；
+        #   * 文件锁保证跨进程写回不互相覆盖；
+        #   * 只有一份文件，不会分叉。
+        if legacy_uid:
+            for acc in self.accounts:
+                if acc.client is not None and _uid_of(acc.client) == legacy_uid:
+                    # ⚠️ 只有当主 session 的凭证**不比**号池里的旧 —— 也就是说
+                    # 主 session 不是一份更新鲜的凭证 —— 才重定向。
+                    #
+                    # 反例：用户刚用 `--login` 重新授权过，凭证写进了主 session
+                    # 文件（新的、活的 RT），而号池里那份的 RT 早就被作废了。
+                    # 这时若把主 client 重定向到号池文件，等于把**刚拿到的活凭证
+                    # 丢掉**、换回一份死凭证 —— 账号立刻又变成 401。
+                    #
+                    # 所以判据是「谁的 refreshToken 更新」：主 session 的 RT 与
+                    # 号池的不同（= 更新鲜）时，把主 session **写回**号池文件
+                    # （以新覆盖旧），再重定向；否则直接重定向。
+                    if self._main_session_is_newer(client, acc):
+                        try:
+                            self._write_session(acc, dict(getattr(client, "session", None) or {}))
+                        except Exception:
+                            pass
+                    self._repoint_client_session(client, acc.session_file)
+                    return
         if token:
             acc_id = "default"
             suffix = 2
@@ -631,6 +685,56 @@ class AccountPool:
             acc.client = client
             self.accounts.append(acc)
             self._save()
+
+    def _repoint_client_session(self, client: Any, session_file: str) -> None:
+        """把一个 client 改绑到另一个 session 文件（共用同一份凭证）。
+
+        用于「主 session 与号池账号是同一 uid」的情况 —— 让两者指向同一个
+        文件，消除 refreshToken 分叉导致的互相作废。
+        """
+        if not session_file:
+            return
+        try:
+            target = pathlib.Path(session_file).expanduser()
+        except (OSError, TypeError):
+            return
+        try:
+            setattr(client, "session_file", target)
+        except Exception:
+            return
+        loader = getattr(client, "_load_session", None)
+        if callable(loader):
+            try:
+                setattr(client, "session", loader())
+            except Exception:
+                pass
+
+    @staticmethod
+    def _main_session_is_newer(client: Any, acc: Account) -> bool:
+        """判断主 session 的凭证是否比号池里那份**更新鲜**。
+
+        ## 为什么需要这个判据
+
+        主 session 文件与号池 session 文件可能是「同一个账号的两次登录」：
+        用户用 `--login` 重新授权后，**新的** refreshToken 写进了主 session
+        文件，而号池里那份的 RT 早已被上游作废。
+
+        这时若无条件把主 client 重定向到号池文件，等于**丢掉刚拿到的活凭证**
+        换回一份死的 —— 账号立刻又 401。
+
+        判据：两份 refreshToken 不同时，认为主 session 更新鲜（重新登录过的
+        必然换了 RT；同一份 RT 则说明只是同一状态的两次拷贝）。
+
+        拿不到可比信息（两边 RT 相同或都为空）→ 返回 False（保守：直接重定向，
+        保持「单一凭证源」这个首要目标）。
+        """
+        sess = getattr(client, "session", None) or {}
+        main_rt = ((sess.get("auth") or {}).get("refreshToken") or "")
+        pool_sess = (getattr(acc.client, "session", None) or {}) if acc.client else {}
+        pool_rt = ((pool_sess.get("auth") or {}).get("refreshToken") or "")
+        if not main_rt or not pool_rt:
+            return False
+        return main_rt != pool_rt
 
     # ------------------------------------------------------------------ 持久化
 
@@ -683,6 +787,8 @@ class AccountPool:
         with self._lock:
             if "checkin_enabled" in patch:
                 self.settings["checkin_enabled"] = bool(patch["checkin_enabled"])
+            if "keepalive_enabled" in patch:
+                self.settings["keepalive_enabled"] = bool(patch["keepalive_enabled"])
             if "checkin_hours" in patch:
                 raw = patch["checkin_hours"]
                 if isinstance(raw, str):
@@ -752,7 +858,11 @@ class AccountPool:
                 session_file = "~" + session_file[len(home):]
         except Exception:
             pass
-        available = bool(acc.enabled and acc.client is not None and not blocked)
+        # ⚠️ needs_reauth 的账号**会被 acquire 跳过**（拿不到号），所以
+        # 「available」必须把它算进去 —— 否则控制台显示「可用」但实际请求
+        # 永远轮不到它，看起来像号池空了却没人被跳过。
+        available = bool(acc.enabled and acc.client is not None and not blocked
+                         and not acc.needs_reauth)
         return {
             "client_loaded": acc.client is not None,
             "id": acc.id,
@@ -782,6 +892,9 @@ class AccountPool:
             "last_error": acc.last_error,
             "last_error_at": acc.last_error_at,
             "needs_reauth": acc.needs_reauth,
+            # 连续授权失败次数：单次不算死，达阈值才标记需重新授权。
+            "auth_fail_count": acc.auth_fail_count,
+            "auth_fail_threshold": self.AUTH_FAIL_THRESHOLD,
             "last_checkin": acc.last_checkin,
             "last_checkin_result": acc.last_checkin_result,
             "last_checkin_detail": acc.last_checkin_detail,
@@ -1116,6 +1229,10 @@ class AccountPool:
             if acc.needs_reauth:
                 acc.needs_reauth = False
                 changed = True
+            # 成功即清零连续失败计数：偶发抖动不该一直累积
+            if acc.auth_fail_count:
+                acc.auth_fail_count = 0
+                changed = True
             if changed:
                 self._save(force=False)
 
@@ -1141,30 +1258,59 @@ class AccountPool:
             acc.last_error_at = _now_iso()
             self._save(force=False)
 
-    def note_session_revoked(self, acc_id: str, text: str | None = None) -> None:
-        """记录「上游撤销了登录会话」，并把账号标记为需要重新授权。
+    def note_session_revoked(self, acc_id: str, text: str | None = None) -> bool:
+        """记录一次「上游撤销了登录会话」，累计连续失败次数。
 
-        这类错误（Session has been revoked / invalid_grant: refresh token revoked）
-        无法靠自动 refresh 恢复——上游已把该账号的会话连同 refresh token 一起
-        作废，必须让用户重新走一次浏览器授权。
+        ## 为什么是连续计数而不是一次就标记
+
+        单次 401 可能只是**网关抖动**或**token 轮换竞态** —— 一次误判就是
+        永久杀号（账号从此不出池）。社区实现（workbuddy-manager 的 patch
+        0024 auth-rejected-auto-disable）明确把「无 12153 的纯 401」和
+        「12153 session dead」并到同一套连续计数上：
+
+          * 单次命中 → 只计数，不动账号状态（下次请求照常选它）；
+          * 连续命中达阈值 → 判定凭证真死，标记需要重新授权。
+
+        两次形态共用一个计数器：同一账号先撞 12153 再撞纯 401，本来就说明
+        凭证状态不会自己好转。
+
+        返回 True 表示本次命中后判定账号已死（需要重新授权）。
         """
         with self._lock:
             acc = self._find(acc_id)
             if acc is None:
-                return
-            acc.needs_reauth = True
-            acc.last_error = revoked_session_message(text)
+                return False
+            acc.auth_fail_count = int(acc.auth_fail_count or 0) + 1
+            count = acc.auth_fail_count
+            if count >= self.AUTH_FAIL_THRESHOLD:
+                acc.needs_reauth = True
+                acc.last_error = revoked_session_message(text)
+                acc.last_error_at = _now_iso()
+                self._save(force=False)
+                return True
+            # 未达阈值：先不清 needs_reauth（可能之前误标过），但记录错误
+            acc.last_error = (
+                f"上游返回 401（会话可能已被撤销），连续失败 {count}/"
+                f"{self.AUTH_FAIL_THRESHOLD} 次：{(text or '')[:160]}"
+            )
             acc.last_error_at = _now_iso()
             self._save(force=False)
+            return False
 
     def clear_needs_reauth(self, acc_id: str) -> None:
-        """重新授权成功后清除标记。"""
+        """重新授权成功后清除标记与失败计数。"""
         with self._lock:
             acc = self._find(acc_id)
             if acc is None:
                 return
+            changed = False
             if acc.needs_reauth:
                 acc.needs_reauth = False
+                changed = True
+            if acc.auth_fail_count:
+                acc.auth_fail_count = 0
+                changed = True
+            if changed:
                 self._save(force=False)
 
     def record_usage(self, acc_id: str, usage: dict[str, Any] | None) -> None:
@@ -1308,8 +1454,11 @@ class AccountPool:
             "X-Domain": str(auth.get("domain") or cfg["domain"]),
             "X-CodeBuddy-Request": "1",
             "X-Request-ID": uuid.uuid4().hex,
-            "X-Machine-ID": hashlib.md5(f"{uid}:machine".encode()).hexdigest(),
-            "X-Session-ID": hashlib.md5(f"{uid}:session".encode()).hexdigest(),
+            # 账号级稳定设备身份（billing 域）：官方客户端在这条链路上带账号级
+            # 设备标识，派生规则与社区实现一致 —— 跨重启恒定、账号间互异。
+            # ⚠️ 与 chat 链路的 X-Session-ID 语义不同：那边是**会话级**的
+            # （官方每次会话新生成），这边是**账号级**的设备标识。
+            **billing_device_headers(uid),
             "X-No-Enterprise-Id": "1",
             "X-Product": "SaaS",
             "X-Client-Version": cfg["desktop_version"],
@@ -1590,6 +1739,11 @@ class AccountPool:
                 "last_run": self._last_scheduler_run,
                 "last_summary": self._last_scheduler_summary or [],
                 "accounts": accounts,
+                # 保活状态：让控制台能显示「保活开关 + 是否在跑」。
+                "keepalive_enabled": bool(self.settings.get("keepalive_enabled", True)),
+                "keepalive_running": bool(self._scheduler_thread and self._scheduler_thread.is_alive()),
+                "keepalive_last_run": self._last_keepalive_run,
+                "keepalive_summary": self._last_keepalive_summary or [],
             }
 
     # ------------------------------------------------------------------ 自动签到调度
@@ -1615,6 +1769,91 @@ class AccountPool:
                 self._maybe_auto_checkin()
             except Exception:
                 pass
+            try:
+                self._maybe_keepalive()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ 保活调度
+
+    def _maybe_keepalive(self) -> None:
+        """保活：定期把「快到期 / 太久没刷新」的账号的 token 轮换一次。
+
+        ## 为什么必须有这一步
+
+        上游的 refreshToken 是**一次性**的：每次 refresh 成功都会轮换出新的
+        RT，旧的立即作废。也就是说 —— **长期不刷新，RT 会自行过期或被上游
+        作废，届时账号只能人工重新登录**。这不是「token 过期了自动刷新一下」
+        能覆盖的场景：accessToken 还能用 28 天，但 RT 可能已经死了。
+
+        社区实现（workbuddy-manager 的 patch 0058 keepalive）给出的三条规则：
+
+          * AT 剩余有效期 < 72 小时 → 刷新（临近到期的号每天最多刷一次，
+            减少无谓的 token 轮换与上游限流/风控暴露）；
+          * auth 文件超过 14 天没被写过 → **强制刷新**（AT 还剩 59 天也要刷，
+            因为「旧『每天全刷』顺带完成的轮换不能丢」）；
+          * expiresAt 未知（到期信息缺失）的存量号 → 24 小时兜底一次
+            （否则每轮都刷，闸门失效）。
+
+        ## 频率
+
+        保活不是无条件轮询。绝大多数轮次应当**零请求**（keepalive_due 返回
+        False），只有真正该轮换时才发一次 refresh —— 否则保活本身会变成
+        持续暴露在风控下的流量。
+        """
+        if not self.settings.get("keepalive_enabled", True):
+            return
+        with self._lock:
+            candidates = [a for a in self.accounts
+                          if a.enabled and a.client is not None and not a.needs_reauth]
+        summary: list[dict[str, Any]] = []
+        for acc in candidates:
+            client = acc.client
+            due = getattr(client, "keepalive_due", None)
+            if not callable(due):
+                continue
+            try:
+                if not due():
+                    continue
+            except Exception:
+                continue
+            refresh = getattr(client, "refresh", None)
+            if not callable(refresh):
+                continue
+            entry: dict[str, Any] = {
+                "id": acc.id,
+                "label": acc.label or acc.id,
+                "realm": self.realm,
+                "ok": False,
+                "detail": "",
+            }
+            try:
+                ok = bool(refresh())
+            except Exception as exc:
+                text = str(exc)
+                entry["detail"] = text[:160]
+                # refresh 被拒（12153 / invalid_grant / revoked）= RT 已被上游
+                # 作废，和上游 401 是同一类「凭证真死」。走同一套连续计数，
+                # 单次只计数不杀号。
+                if is_session_revoked(text):
+                    dead = self.note_session_revoked(acc.id, text)
+                    entry["detail"] = revoked_session_message(text)
+                    entry["needs_reauth"] = bool(dead)
+                else:
+                    self.mark_error(acc.id, f"保活刷新失败: {text[:160]}")
+                summary.append(entry)
+                continue
+            if ok:
+                self.note_success(acc.id)
+                entry["ok"] = True
+                entry["detail"] = "已刷新"
+                diagnostic("keepalive_refreshed", account_id=acc.id, realm=self.realm)
+            else:
+                self.mark_error(acc.id, "保活刷新未成功")
+                entry["detail"] = "刷新未成功"
+            summary.append(entry)
+        self._last_keepalive_run = _now_iso()
+        self._last_keepalive_summary = summary
 
     def _maybe_auto_checkin(self) -> None:
         if not self.settings.get("checkin_enabled", True):

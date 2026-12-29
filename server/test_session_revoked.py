@@ -106,15 +106,49 @@ def _make_pool(tmp_path, count=1):
     return pool
 
 
-def test_note_session_revoked_sets_flag(tmp_path):
+def test_note_session_revoked_counts_before_flagging(tmp_path):
+    """单次会话撤销**不**立刻判死 —— 只累计连续失败计数。
+
+    为什么：单次 401 可能是网关抖动或 token 轮换竞态，一次误判就是永久
+    杀号（账号从此不出池）。社区实现（patch 0024）对「12153 session dead」
+    与「纯 401」用同一套连续计数，阈值取 2。
+    """
     pool = _make_pool(tmp_path)
     acc = pool.accounts[0]
     assert acc.needs_reauth is False
 
-    pool.note_session_revoked(acc.id, "Session has been revoked")
+    dead = pool.note_session_revoked(acc.id, "Session has been revoked")
 
+    assert dead is False
+    assert acc.needs_reauth is False
+    assert acc.auth_fail_count == 1
+    assert "撤销" in (acc.last_error or "") or "401" in (acc.last_error or "")
+
+
+def test_note_session_revoked_flags_after_threshold(tmp_path):
+    """连续失败达阈值 → 判定凭证真死，标记需要重新授权。"""
+    pool = _make_pool(tmp_path)
+    acc = pool.accounts[0]
+
+    pool.note_session_revoked(acc.id, "Session has been revoked")
+    dead = pool.note_session_revoked(acc.id, "Session has been revoked")
+
+    assert dead is True
     assert acc.needs_reauth is True
     assert "撤销" in (acc.last_error or "") or "revoked" in (acc.last_error or "")
+
+
+def test_note_success_clears_fail_count(tmp_path):
+    """成功即清零连续失败计数：偶发抖动不该一直累积。"""
+    pool = _make_pool(tmp_path)
+    acc = pool.accounts[0]
+    pool.note_session_revoked(acc.id, "Session has been revoked")
+    assert acc.auth_fail_count == 1
+
+    pool.note_success(acc.id)
+
+    assert acc.auth_fail_count == 0
+    assert acc.needs_reauth is False
 
 
 def test_note_success_clears_needs_reauth(tmp_path):
@@ -131,6 +165,7 @@ def test_clear_needs_reauth(tmp_path):
     acc.needs_reauth = True
     pool.clear_needs_reauth(acc.id)
     assert acc.needs_reauth is False
+    assert acc.auth_fail_count == 0
 
 
 def test_acquire_skips_revoked_account_when_others_available(tmp_path):
@@ -163,6 +198,7 @@ def test_public_account_exposes_needs_reauth(tmp_path):
     pool = _make_pool(tmp_path)
     acc = pool.accounts[0]
     pool.note_session_revoked(acc.id, "Session has been revoked")
+    pool.note_session_revoked(acc.id, "Session has been revoked")
     info = pool.public_account(acc)
     assert info["needs_reauth"] is True
 
@@ -193,6 +229,8 @@ def test_upstream_401_revoked_is_reported_as_needs_reauth(tmp_path):
 
     这里不启动 HTTP 服务，而是直接验证判定链路：
     header + body → is_session_revoked → note_session_revoked → 账号被跳过。
+
+    连续两次才判死：单次可能是抖动（见 test_note_session_revoked_counts_before_flagging）。
     """
     header = ('Bearer realm="copilot", error="invalid_token", '
               'error_description="Session has been revoked, please login again"')
@@ -202,8 +240,9 @@ def test_upstream_401_revoked_is_reported_as_needs_reauth(tmp_path):
     pool = _make_pool(tmp_path, count=1)
     acc = pool.accounts[0]
 
-    if is_session_revoked(f"{header} {body}"):
-        pool.note_session_revoked(acc.id, f"{header} {body}")
+    for _ in range(2):
+        if is_session_revoked(f"{header} {body}"):
+            pool.note_session_revoked(acc.id, f"{header} {body}")
 
     assert acc.needs_reauth is True
     with pytest.raises(AccountPoolError) as exc:

@@ -52,6 +52,7 @@ import uvicorn
 from dsml_parser import DSMLStreamBuffer, parse_all_tool_calls, remove_all_tool_call_markers
 
 from codebuddy_client_demo import CodeBuddyClient, CodeBuddyError
+from device_identity import session_id_header_value
 from account_pool import (
     AccountPool,
     AccountPoolError,
@@ -1946,6 +1947,39 @@ async def create_message(request: Request):
 # 核心：转发请求到上游
 # ============================================================================
 
+def _try_recover_session(state: "ProxyState", account: Any) -> bool:
+    """会话被上游撤销后，尝试用 refreshToken 自动救回。
+
+    ## 为什么值得一试
+
+    上游的 refreshToken 是**一次性**的：一次成功刷新就轮换出新的 RT。
+    这带来一个反直觉的局面 —— 上游撤销的往往只是**accessToken 所在的
+    那次会话**，而 refreshToken 可能仍然是好的（比如同一账号在别处登录，
+    旧会话被踢掉，但轮换出去的 RT 尚未被用掉）。此时自动 refresh 就能救回，
+    不必让用户重新走浏览器授权。
+
+    refresh 失败（12153 / invalid_grant）才说明 RT 也被作废了 —— 那才需要
+    重新授权。
+
+    返回 True 表示已刷新成功（token 已换新），调用方可以重试请求。
+    """
+    client = getattr(account, "client", None)
+    if client is None:
+        return False
+    refresh = getattr(client, "refresh", None)
+    if not callable(refresh):
+        return False
+    try:
+        ok = bool(refresh())
+    except Exception as exc:
+        diagnostic("session_recover_failed", account_id=getattr(account, "id", ""),
+                   error=str(exc)[:200])
+        return False
+    if ok:
+        diagnostic("session_recovered", account_id=getattr(account, "id", ""))
+    return ok
+
+
 def _build_upstream_headers(
     state: "ProxyState",
     client: Any,
@@ -2001,6 +2035,10 @@ def _build_upstream_headers(
         **client_headers,
         "x-conversation-message-id": msg_id,
         "x-conversation-request-id": req_id,
+        # 会话级 X-Session-ID（官方 genie 扩展的做法）：取会话标识去掉连字符。
+        # ⚠️ 必须是**会话级**而非账号级 —— 官方每次会话新生成；用账号级常量
+        # 会让一个账号的所有会话共用同一个 session id，反而更异常。
+        "x-session-id": session_id_header_value(conv_id),
         # 官方国际版 chat：X-Request-ID 与 X-Conversation-Message-ID 同值；
         # 国内版：X-Request-ID 与 X-Conversation-Request-ID 同值。按平台对齐。
         "x-request-id": msg_id if client.platform == "workbuddy-ai" else req_id,
@@ -2309,15 +2347,24 @@ async def stream_upstream(
                     # 真正原因在 WWW-Authenticate 头：
                     #   error="invalid_token",
                     #   error_description="Session has been revoked, please login again"
-                    # 这种情况自动 refresh 救不回来（refresh token 也被作废），
-                    # 但多账号池可以换一个账号继续服务。
+                    #
+                    # ⚠️ 单次 401 **不立刻判死**：可能是网关抖动，也可能是 token
+                    # 轮换竞态。正确处置是「先试一次 refresh 救回」；救不回时
+                    # 只累计连续失败计数，达阈值才标记需重新授权（社区实现
+                    # patch 0024 auth-rejected-auto-disable 同口径）。
                     revoked_hint = (resp.headers.get("www-authenticate") or "")
                     probe = f"{revoked_hint} {error_text}"
                     if is_session_revoked(probe):
-                        state.pool.note_session_revoked(account.id, probe)
-                        error_message = revoked_session_message(probe)
-                        diagnostic("upstream_session_revoked", protocol=protocol,
-                                   account_id=account.id)
+                        recovered = _try_recover_session(state, account)
+                        if recovered:
+                            diagnostic("upstream_session_recovered", protocol=protocol,
+                                       account_id=account.id)
+                            error_message = "会话已被撤销，已通过刷新令牌自动恢复"
+                        else:
+                            dead = state.pool.note_session_revoked(account.id, probe)
+                            error_message = revoked_session_message(probe)
+                            diagnostic("upstream_session_revoked", protocol=protocol,
+                                       account_id=account.id, confirmed=dead)
                     else:
                         state.pool.note_error(account.id, f"HTTP 401: {revoked_hint or error_text[:200]}")
                         error_message = f"Upstream API error (HTTP 401): {error_text[:200]}"
@@ -2853,17 +2900,29 @@ async def collect_upstream(
                         # WWW-Authenticate 头里：
                         #   error="invalid_token",
                         #   error_description="Session has been revoked, please login again"
-                        # 这种必须标记账号「需要重新授权」——自动 refresh 会失败
-                        # （invalid_grant: refresh token revoked），只能用户重新登录。
+                        #
+                        # ⚠️ 先试一次 refresh 救回（上游撤销的常常只是 accessToken
+                        # 那次会话，RT 可能还好好的）；救不回才累计连续失败计数，
+                        # 达阈值才标记需重新授权。单次就判死会误杀偶发抖动。
                         revoked_hint = (resp.headers.get("www-authenticate") or "")
                         probe = f"{revoked_hint} {error_text}"
                         if is_session_revoked(probe):
-                            state.pool.note_session_revoked(account.id, probe)
+                            recovered = _try_recover_session(state, account)
+                            if recovered:
+                                diagnostic("upstream_session_recovered", protocol=protocol,
+                                           account_id=account.id)
+                                raise HTTPException(status_code=401, detail={"error": {
+                                    "message": "会话已被撤销，已通过刷新令牌自动恢复，请重试",
+                                    "type": "session_recovered",
+                                    "code": 401,
+                                    "retryable": True,
+                                }})
+                            dead = state.pool.note_session_revoked(account.id, probe)
                             raise HTTPException(status_code=401, detail={"error": {
                                 "message": revoked_session_message(probe),
                                 "type": "session_revoked",
                                 "code": 401,
-                                "needs_reauth": True,
+                                "needs_reauth": bool(dead),
                             }})
                         state.pool.note_error(account.id, f"HTTP 401: {revoked_hint or error_text[:200]}")
                     elif account is not None:

@@ -250,6 +250,10 @@ class TestIntlOfficialHeaderParity:
         "x-stainless-runtime", "x-stainless-runtime-version",
         "traceparent", "b3", "x-b3-traceid", "x-b3-spanid",
         "x-b3-parentspanid", "x-b3-sampled", "x-trace-id",
+        # 会话级 X-Session-ID：2026-09-25 抓包时官方还没发这个头，但官方
+        # CN 客户端的 genie 扩展现在会发（取值 = sessionId 去连字符，
+        # 与 X-Conversation-ID 同族）。见 device_identity.session_id_header_value。
+        "x-session-id",
         "acp-connection-id",  # 官方有我们没有；允许出现在集合中，宽松计入
     }
 

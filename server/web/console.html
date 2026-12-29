@@ -457,11 +457,17 @@
             <label class="split" style="gap:7px;cursor:pointer;font-weight:650;font-size:13px">
               <input type="checkbox" id="chkEnabled" style="width:16px;height:16px"> 启用自动签到
             </label>
+            <label class="split" style="gap:7px;cursor:pointer;font-weight:650;font-size:13px" title="refreshToken 是一次性的，长期不轮换会自行过期 / 被上游作废，届时账号只能人工重新登录">
+              <input type="checkbox" id="chkKeepalive" style="width:16px;height:16px"> 启用保活刷新
+            </label>
             <div class="split" style="gap:8px">
               <label for="inpHours" style="font-size:12.5px;color:var(--muted)">每日整点（逗号分隔）</label>
               <input type="text" id="inpHours" style="width:170px" placeholder="9, 21">
             </div>
             <button class="btn primary sm" id="btnSaveCheckin">保存设置</button>
+          </div>
+          <div class="banner info">
+            保活刷新只在「access token 剩余不足 72 小时」或「凭证文件超 14 天未更新」时才真正发一次刷新请求，其余轮次零请求 —— 避免保活本身变成持续暴露在风控下的流量。
           </div>
           <div class="banner info">
             签到接口：<code>POST /v2/billing/meter/daily-checkin</code>（国内版走 <code>www.codebuddy.cn</code>，海外版走 <code>www.workbuddy.ai</code>）。
@@ -835,6 +841,12 @@
     else if (a.token_valid) chips.push(`<span class="chip ok">可用</span>`);
     else chips.push(`<span class="chip bad">Token 过期</span>`);
     if (a.has_refresh_token) chips.push(`<span class="chip blue">可自动刷新</span>`);
+    // 连续授权失败计数：单次不算死，达阈值才判死。把进度显出来，
+    // 免得「为什么这个号没被标记但也没在用」变成玄学。
+    const fails = a.auth_fail_count || 0;
+    if (fails > 0 && !a.needs_reauth) {
+      chips.push(`<span class="chip warn" title="连续 401/会话撤销计数">认证失败 ${fails}/${a.auth_fail_threshold || 2}</span>`);
+    }
     return chips;
   }
 
@@ -1182,6 +1194,8 @@
       if (!ok.length) throw new Error("两个网关都不可达");
       const primary = ok.find(x => x.realm === LOCAL_REALM) || ok[0];
       $("#chkEnabled").checked = !!primary.enabled;
+      // 保活开关：两个区可能不同步，任一开启即视为开启（保存时会写两边）
+      $("#chkKeepalive").checked = ok.some(x => x.keepalive_enabled !== false);
       $("#inpHours").value = (primary.hours || []).join(", ");
       $("#schedulerHint").textContent = ok.map(x => `${REALM_SHORT[x.realm]}: ${x.scheduler_running ? "调度线程运行中" : "未运行"}`).join(" · ");
       const accounts = ok.flatMap(x => (x.accounts || []).map(a => ({...a, realm: x.realm})));
@@ -1245,7 +1259,11 @@
 
   $("#btnSaveCheckin").addEventListener("click", async () => {
     const hours = $("#inpHours").value.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean).map(Number);
-    const payload = JSON.stringify({ checkin_enabled: $("#chkEnabled").checked, checkin_hours: hours });
+    const payload = JSON.stringify({
+      checkin_enabled: $("#chkEnabled").checked,
+      checkin_hours: hours,
+      keepalive_enabled: $("#chkKeepalive").checked,
+    });
     const settled = await Promise.allSettled(["cn", "globe"].map(realm =>
       apiRealm(realm, "/api/checkin/settings", {method:"POST", body: payload})));
     const okN = settled.filter(x => x.status === "fulfilled").length;

@@ -30,6 +30,14 @@ import urllib.request
 import webbrowser
 from typing import Any, Iterator
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from session_sync import (  # noqa: E402
+    adopt_newer_tokens_from_disk,
+    refresh_single_flight,
+    session_file_lock,
+)
+
 try:
     import certifi
     _SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
@@ -83,27 +91,32 @@ class WorkBuddyAIClient:
         self.session_file.parent.mkdir(parents=True, exist_ok=True)
         # 原子写：先写同目录临时文件再 os.replace，避免进程并发/异常退出时
         # 留下截断的 session JSON 导致登录态丢失。
-        tmp = self.session_file.with_name(
-            f".{self.session_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(tmp, flags, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(session, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, self.session_file)
+        #
+        # 外层再套一把跨进程文件锁：原子替换只保证「文件不会写坏」，不保证
+        # 「更新不会丢」——两个写者各自拿着旧快照做「读—改—写」时，后写者
+        # 会用旧 token 覆盖刚换新的那份，把账号直接作废（refreshToken 一次性）。
+        with session_file_lock(self.session_file):
+            tmp = self.session_file.with_name(
+                f".{self.session_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            fd = os.open(tmp, flags, 0o600)
             try:
-                os.chmod(self.session_file, 0o600)
-            except OSError:
-                pass
-        finally:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(session, stream, ensure_ascii=False, indent=2)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, self.session_file)
+                try:
+                    os.chmod(self.session_file, 0o600)
+                except OSError:
+                    pass
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
         self.session = session
 
     @staticmethod
@@ -168,6 +181,10 @@ class WorkBuddyAIClient:
             headers["X-Tenant-Id"] = str(account["enterpriseId"])
         if auth.get("domain"):
             headers["X-Domain"] = str(auth["domain"])
+        # ⚠️ 这里**不**注入 X-Machine-ID / X-Session-ID：
+        # 核对官方客户端实现，chat 链路根本不发 X-Machine-ID；而官方
+        # X-Session-ID 是**会话级**的（每次会话新生成），不是账号级常量。
+        # chat 侧的会话级 X-Session-ID 由代理层按会话注入。
         return headers
 
     def login(self, *, open_browser: bool = True, timeout: int = 300) -> None:
@@ -237,29 +254,98 @@ class WorkBuddyAIClient:
         return headers
 
     def refresh(self) -> bool:
+        """用 refreshToken 换新 accessToken。
+
+        ## 为什么要这么绕
+
+        上游的 refreshToken 是**一次性**的：每次 refresh 成功都会轮换出新的
+        RT，旧的立即作废。于是有一条极凶险的规则：
+
+            同一个账号的 RT 被用掉两次 → 第二次必然撞 12153
+            （invalid_grant: refresh token revoked）→ 整条 RT 链作废
+            → 该账号从此恒 401，只能人工重新登录。
+
+        所以 refresh 必须做到：
+          1. **同账号串行**（进程内按 uid 加锁）——并发 refresh 会把同一个
+             RT 送上游两次；
+          2. **跨进程兜底**——失败若是「会话已死」（12153），先回读磁盘
+             session 文件：若磁盘上的 RT 与内存快照不同，说明另一个进程
+             已经刷新并写回了，**磁盘那份才是有效的**，采纳它重试一次；
+          3. **写回加文件锁**——避免两个写者用旧快照互相覆盖。
+        """
+        account = self.session.get("account") or {}
+        uid = str(account.get("uid") or "").strip()
+        lock_key = uid or str(self.session_file)
+        with refresh_single_flight(lock_key):
+            return self._refresh_locked()
+
+    def _refresh_locked(self) -> bool:
         auth = self.session.get("auth") or {}
         refresh_token = auth.get("refreshToken")
         if not refresh_token:
             return False
-        payload = self._unwrap(
-            self._request(
-                "POST",
-                f"/v2{self.prefix}/auth/token/refresh",
-                headers={
-                    **self.auth_headers(access=False, refresh=True),
-                    "X-Auth-Refresh-Source": "plugin",
-                },
-                body={},
+        try:
+            payload = self._unwrap(
+                self._request(
+                    "POST",
+                    f"/v2{self.prefix}/auth/token/refresh",
+                    headers={
+                        **self.auth_headers(access=False, refresh=True),
+                        "X-Auth-Refresh-Source": "plugin",
+                    },
+                    body={},
+                )
             )
-        )
+        except WorkBuddyAIError as exc:
+            if not self._adopt_disk_tokens_if_newer(exc):
+                raise
+            # 磁盘上的 RT 才是有效的（内存这份已被别的进程轮换作废），
+            # 用它**再试一次**。只试一次 —— 再多试就是把同一个 RT 反复送
+            # 上游，正是把账号作废的原因。
+            payload = self._unwrap(
+                self._request(
+                    "POST",
+                    f"/v2{self.prefix}/auth/token/refresh",
+                    headers={
+                        **self.auth_headers(access=False, refresh=True),
+                        "X-Auth-Refresh-Source": "plugin",
+                    },
+                    body={},
+                )
+            )
         if not isinstance(payload, dict) or not payload.get("accessToken"):
             return False
+        # ⚠️ 这里要**重新读** auth：上面可能已采纳了磁盘上的新 token（内存里
+        # 那份 RT 已被轮换作废）。用旧快照合并会把作废的 RT 写回磁盘。
+        auth = self.session.get("auth") or {}
         # 刷新响应可能不返回 refreshToken/domain，不能整体替换丢掉旧字段；
         # 若响应没有 expiresAt 则移除旧值，交给 JWT exp 判断真实过期时间。
         merged = {**auth, **payload}
         if not payload.get("expiresAt"):
             merged.pop("expiresAt", None)
+        # 落盘元数据：官方客户端的 auth JSON 里有这几个字段，我们此前没有，
+        # 导致「无法判断 RT 是否该轮换、无法显示有效期」。
+        now_ms = int(time.time() * 1000)
+        merged["lastRefreshTime"] = now_ms
+        expires_in = payload.get("expiresIn")
+        if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool):
+            merged["expiresAt"] = now_ms + int(expires_in) * 1000
+        elif self._token_exp_ms(merged.get("accessToken")):
+            merged["expiresAt"] = self._token_exp_ms(merged.get("accessToken"))
         self._save_session({**self.session, "auth": merged})
+        return True
+
+    def _adopt_disk_tokens_if_newer(self, exc: Exception) -> bool:
+        """refresh 失败后回读磁盘 session，若磁盘 token 更新就采纳它。"""
+        text = str(exc)
+        if not ("12153" in text or "invalid_grant" in text or "revoked" in text):
+            return False
+        disk = adopt_newer_tokens_from_disk(self.session_file, self.session)
+        if disk is None:
+            return False
+        # 采纳磁盘版本（另一进程已刷新写回，内存这份的 RT 已作废）。
+        # 用合并而非整体替换：保留 session 文件里 auth/account 之外的顶层字段。
+        self.session = {**self.session, **disk}
         return True
 
     @staticmethod
@@ -297,6 +383,56 @@ class WorkBuddyAIClient:
             print("access token 已刷新")
             return
         self.login(open_browser=open_browser)
+
+    # ------------------------------------------------------------------ 保活
+
+    # 保活刷新窗口：AT 剩余有效期小于该值才主动轮换（社区实现同值 72h）。
+    KEEPALIVE_WINDOW_MS = 72 * 3600 * 1000
+    # 保活最长间隔：即使 AT 还很久，也至少每 14 天刷新一次 ——
+    # refreshToken 是一次性的，长期不轮换它会自行过期 / 被作废。
+    KEEPALIVE_MAX_AGE_MS = 14 * 24 * 3600 * 1000
+    # 到期未知（expiresAt 缺失且 JWT 解析不出）的存量号兜底间隔。
+    KEEPALIVE_UNKNOWN_GAP_MS = 24 * 3600 * 1000
+
+    def keepalive_due(self, *, now_ms: int | None = None) -> bool:
+        """判断这个账号现在是否需要做一次保活刷新。
+
+        返回 False 表示「不需要发请求」——保活不是无条件轮询，绝大多数轮次
+        应该零请求，否则反而增加风控暴露面。
+        """
+        now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        auth = self.session.get("auth") or {}
+        if not auth.get("refreshToken"):
+            return False
+        expires_at = int(auth.get("expiresAt") or 0) or self._token_exp_ms(auth.get("accessToken"))
+        if expires_at:
+            if expires_at <= now_ms:
+                return True
+            if (expires_at - now_ms) <= self.KEEPALIVE_WINDOW_MS:
+                return True
+        else:
+            last = int(auth.get("lastRefreshTime") or 0) or self._session_file_mtime_ms()
+            if last and (now_ms - last) > self.KEEPALIVE_UNKNOWN_GAP_MS:
+                return True
+            return False
+        last_write = self._session_file_mtime_ms()
+        if last_write and (now_ms - last_write) > self.KEEPALIVE_MAX_AGE_MS:
+            return True
+        return False
+
+    def _session_file_mtime_ms(self) -> int:
+        """session 文件的最后写入时间（epoch 毫秒），读不到返回 0。"""
+        try:
+            return int(self.session_file.stat().st_mtime * 1000)
+        except OSError:
+            return 0
+
+    def keepalive_refresh(self) -> bool:
+        """做一次保活刷新。返回是否真的换了新 token。"""
+        try:
+            return self.refresh()
+        except WorkBuddyAIError:
+            return False
 
     def fetch_cloud_config(self) -> dict[str, Any]:
         """拉取 /v3/config?repos= 云端产品配置（含 endpoint / models）。"""
