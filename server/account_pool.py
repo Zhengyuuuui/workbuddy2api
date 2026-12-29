@@ -788,6 +788,16 @@ class AccountPool:
             return int(at_iat)
         return 0
 
+    # 时间戳兜底比较的宽限窗口（毫秒）。
+    #
+    # 为什么需要它：主 session 文件的 mtime 是**亚秒精度**，而号池的
+    # `imported_at_ms` 多半是**秒级截断**的（JWT `iat` 只有秒）。同一个凭证
+    # 在两处的记录最多差 999ms —— 直接比 `>` 会出现「主文件比号池新 820ms」
+    # 的假象，进而把一份**更旧**的凭证覆盖回号池。
+    #
+    # 宽限窗口让这种亚秒抖动不足以翻转结论。
+    _TIMESTAMP_GRACE_MS = 60_000
+
     @classmethod
     def _main_session_is_newer(cls, client: Any, acc: Account,
                                main_session_file: str = "") -> bool:
@@ -795,10 +805,12 @@ class AccountPool:
 
         ## 判据（按优先级）
 
-        1. **导入时间戳**（首选）：主 session 文件的**最后写入时间** vs 号池
-           账号的 `imported_at_ms`。两者都是「这份凭证什么时候到达这个位置」，
-           语义完全可比，且不依赖任何凭证内容解析。
-        2. **签发时间**（兜底）：refreshToken 的 JWT `iat` claim。
+        1. **凭证签发时间**（首选，权威）：refreshToken 的 JWT `iat` claim。
+           这是凭证**自身**的属性 —— 新凭证的 iat 必然更大，refresh 轮换后
+           也一样。与「凭证存在哪个文件」无关，因此不会被写文件之类的动作
+           干扰。
+        2. **导入时间戳**（兜底）：主 session 文件的 mtime vs 号池账号的
+           `imported_at_ms`，带 60s 宽限窗口（见 `_TIMESTAMP_GRACE_MS`）。
 
         ## 为什么不能只看「两份 RT 是否不同」
 
@@ -812,16 +824,19 @@ class AccountPool:
         覆盖是破坏性的 —— 用一份可能已作废的凭证替换一份活的。所以判据必须
         可靠；拿不到可比信息时保守返回 False（只重定向，不覆盖）。
         """
-        main_at = cls._file_mtime_ms(main_session_file)
-        pool_at = int(acc.imported_at_ms or 0)
-        if main_at and pool_at:
-            return main_at > pool_at
-        # 兜底：签发时间
         main_iat = cls._session_issued_at(getattr(client, "session", None) or {})
         pool_iat = cls._session_issued_at(
             (getattr(acc.client, "session", None) or {}) if acc.client else {})
         if main_iat and pool_iat:
+            # 两边都有签发时间 → 这是权威判据，直接用它，不看文件时间。
+            # 相等时返回 False（保守：不覆盖）。
             return main_iat > pool_iat
+
+        # 兜底：导入时间戳（带宽限窗口，避免亚秒抖动翻转结论）
+        main_at = cls._file_mtime_ms(main_session_file)
+        pool_at = int(acc.imported_at_ms or 0)
+        if main_at and pool_at:
+            return main_at > pool_at + cls._TIMESTAMP_GRACE_MS
         return False
 
     @staticmethod

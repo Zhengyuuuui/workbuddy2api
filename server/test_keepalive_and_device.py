@@ -458,6 +458,68 @@ def _make_jwt(iat: int, jti: str = "x") -> str:
     return f"{seg({'alg': 'none'})}.{seg({'iat': iat, 'jti': jti})}.sig"
 
 
+def test_subsecond_mtime_jitter_must_not_flip_decision(tmp_path):
+    """**亚秒级**的 mtime 抖动不能翻转「谁更新鲜」的结论。
+
+    ## 这是真实事故的最后一环
+
+    现实里主 session 文件的 mtime 是亚秒精度（`…6820ms`），而号池的
+    `imported_at_ms` 多半来自 JWT `iat`（**秒级**，`.000`）—— 两份**同一个**
+    凭证在两处的记录最多差 999ms。
+
+    若直接比 `main_mtime > pool_imported_at`，就会因为这 820ms 的假差值判定
+    「主 session 更新鲜」→ 把**旧的死凭证**覆盖回号池 → 刚登录好的账号立刻
+    又掉登录（重启网关必现）。
+
+    修法：① 优先用凭证自身的签发时间（权威）；② 兜底比时间戳时加宽限窗口。
+    """
+    import account_pool
+
+    uid = "uid-shared"
+    pool_sess = tmp_path / "pool" / "9ff304df.json"
+    main_sess = tmp_path / "main.json"
+    pool_sess.parent.mkdir(parents=True, exist_ok=True)
+    # 两份是**同一个**凭证（iat 完全相同）
+    same = _make_jwt(2000, "same-rt")
+    pool_sess.write_text(json.dumps({
+        "auth": {"accessToken": _make_jwt(2000, "same-at"),
+                 "refreshToken": same, "domain": "www.codebuddy.cn"},
+        "account": {"uid": uid, "nickname": "n"},
+    }), encoding="utf-8")
+    main_sess.write_text(json.dumps({
+        "auth": {"accessToken": _make_jwt(2000, "same-at"),
+                 "refreshToken": same, "domain": "www.codebuddy.cn"},
+        "account": {"uid": uid, "nickname": "n"},
+    }), encoding="utf-8")
+
+    # 主 session 的 mtime 比号池的 imported_at 晚 **820ms**（亚秒精度假差值）
+    import time as _time
+    pool_ms = 1798378346000  # 秒级：iat * 1000
+    main_ms = pool_ms + 820   # 亚秒精度 → 看起来"更新"
+    os.utime(main_sess, (main_ms / 1000, main_ms / 1000))
+
+    accounts_file = tmp_path / "accounts.json"
+    accounts_file.write_text(json.dumps({
+        "settings": {},
+        "accounts": [{
+            "id": "9ff304df", "label": "pooled",
+            "session_file": str(pool_sess), "enabled": True,
+            "imported_at": "2026-12-27 21:32:26",
+            "imported_at_ms": pool_ms,
+        }],
+    }), encoding="utf-8")
+
+    main_client = codebuddy_client_demo.CodeBuddyClient(
+        "https://copilot.tencent.com", session_file=main_sess)
+    pool = account_pool.AccountPool.for_client(
+        main_client, accounts_file=accounts_file)
+
+    acc = pool.accounts[0]
+    # 签发时间完全相同 → 谁也不比谁更新 → 不覆盖
+    assert pool._main_session_is_newer(main_client, acc, str(main_sess)) is False, (
+        "同一份凭证不得因为 mtime 的亚秒抖动而被判成「主 session 更新鲜」")
+
+
 def test_account_has_import_timestamp(tmp_path):
     """每个账号都要有**导入时间戳**（ISO + 毫秒），落盘并可读回。"""
     import account_pool
