@@ -528,6 +528,16 @@ class AccountPool:
     # 「无 12153 的纯 401」，阈值取 2。
     AUTH_FAIL_THRESHOLD = 2
 
+    # 浏览器授权的轮询窗口（秒）。
+    #
+    # 浏览器授权是**人工**操作 —— 用户可能要切窗口、过验证码、甚至中途
+    # 被打断。窗口太短的话，用户点完授权发现什么也没发生（表现为「登录
+    # 超时」），非常难排查。给足 30 分钟。
+    LOGIN_POLL_TIMEOUT_S = 1800
+
+    # 待登录记录在内存里的保留时长（秒）—— 应略大于轮询窗口。
+    LOGIN_RECORD_TTL_S = LOGIN_POLL_TIMEOUT_S + 300
+
     def __init__(
         self,
         *,
@@ -1273,7 +1283,7 @@ class AccountPool:
         }
         with self._lock:
             # 清理已超时的待登录记录，避免长期运行内存增长
-            cutoff = time.time() - 900
+            cutoff = time.time() - self.LOGIN_RECORD_TTL_S
             self._pending_logins = {
                 k: v for k, v in self._pending_logins.items()
                 if v.get("created", 0) >= cutoff
@@ -1281,7 +1291,13 @@ class AccountPool:
             self._pending_logins[state] = info
 
         def _poll() -> None:
-            deadline = time.monotonic() + 600
+            # 轮询窗口给足 30 分钟。
+            #
+            # 为什么：浏览器授权是**人工**操作 —— 用户可能正在开会、切窗口、
+            # 或者要过验证码。窗口太短（比如原来 600 秒）的话，授权还没完成
+            # 轮询线程就退出了，用户明明点了授权却什么也没发生 —— 表现为
+            # 「登录超时」，非常难排查。
+            deadline = time.monotonic() + self.LOGIN_POLL_TIMEOUT_S
             last_err = ""
             while time.monotonic() < deadline:
                 time.sleep(1.0)
@@ -1338,7 +1354,8 @@ class AccountPool:
             info = self._pending_logins.get(str(state or ""))
             if not info:
                 return {"status": "unknown", "message": "state 不存在或已过期"}
-            if info.get("status") == "pending" and time.time() - info.get("created", 0) > 900:
+            if info.get("status") == "pending" and \
+                    time.time() - info.get("created", 0) > self.LOGIN_RECORD_TTL_S:
                 return {"status": "unknown", "message": "state 不存在或已过期"}
             return {k: v for k, v in info.items() if k != "created"}
 
