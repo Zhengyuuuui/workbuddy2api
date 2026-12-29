@@ -820,7 +820,7 @@
       <thead><tr><th>账号</th><th>区域</th><th>余额</th><th>状态</th><th>今日用量</th><th>Token 有效期</th><th>最近签到</th></tr></thead>
       <tbody>${accountsCache.map(a => `
         <tr class="row-hover">
-          <td><strong>${esc(a.label)}</strong><div class="mono" style="color:var(--muted);font-size:11px">${esc(a.uid || a.id)}</div></td>
+          <td><strong>${esc(a.label)}</strong><div class="mono" style="color:var(--muted);font-size:11px">${esc(a.uid || a.id)}</div>${a.imported_at ? `<div style="color:var(--muted);font-size:11px" title="这份凭证导入号池的时间">导入 ${esc(a.imported_at)}</div>` : ""}</td>
           <td>${realmChip(a.realm)}</td>
           <td>${creditsCell(a)}</td>
           <td>${accountStatusChips(a).slice(0,2).join(" ")}</td>
@@ -931,7 +931,7 @@
           <div class="avatar">${esc(initial)}</div>
           <div style="min-width:0;flex:1">
             <div class="acc-name">${esc(a.label)} ${realmChip(realm)} ${chips}</div>
-            <div class="acc-sub">${esc(a.nickname || a.uid || a.id)} · <span class="mono">${esc(a.session_file || "")}</span></div>
+            <div class="acc-sub">${esc(a.nickname || a.uid || a.id)} · <span class="mono">${esc(a.session_file || "")}</span>${a.imported_at ? ` · <span title="这份凭证导入号池的时间">导入 ${esc(a.imported_at)}</span>` : ""}</div>
           </div>
           <div class="acc-actions">
             ${a.needs_reauth ? `<button class="btn sm primary" data-act="reauth" data-id="${esc(a.id)}" data-realm="${esc(realm)}" title="重新授权登录该账号">重新授权</button>` : ""}

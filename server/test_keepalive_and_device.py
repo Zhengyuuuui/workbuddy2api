@@ -355,7 +355,10 @@ def test_chat_headers_include_session_level_session_id(tmp_path):
     client.session = {"auth": {"accessToken": "AT", "domain": "www.codebuddy.cn"},
                       "account": {"uid": "uid-1"}}
 
-    state = ProxyState(client=client, mock_dir=None, log_file=None)
+    # ⚠️ 必须显式指定 accounts_file：ProxyState 会建号池，不传的话会写
+    # **真实的** ~/.workbuddy2api/cn/accounts.json（曾污染过真实号池）。
+    state = ProxyState(client=client, mock_dir=None, log_file=None,
+                       accounts_file=tmp_path / "accounts.json")
     _, headers = _build_upstream_headers(
         state, client, {"model": "deepseek-v4.1-flash"}, "conv-1234-abcd")
 
@@ -455,37 +458,133 @@ def _make_jwt(iat: int, jti: str = "x") -> str:
     return f"{seg({'alg': 'none'})}.{seg({'iat': iat, 'jti': jti})}.sig"
 
 
+def test_account_has_import_timestamp(tmp_path):
+    """每个账号都要有**导入时间戳**（ISO + 毫秒），落盘并可读回。"""
+    import account_pool
+
+    sess = tmp_path / "s.json"
+    sess.write_text(json.dumps({
+        "auth": {"accessToken": "at", "refreshToken": "rt"},
+        "account": {"uid": "uid-1"},
+    }), encoding="utf-8")
+    accounts_file = tmp_path / "accounts.json"
+
+    pool = account_pool.AccountPool.for_client(
+        codebuddy_client_demo.CodeBuddyClient(
+            "https://copilot.tencent.com", session_file=sess),
+        accounts_file=accounts_file)
+
+    acc = pool.accounts[0]
+    assert acc.imported_at, "账号必须有导入时间"
+    assert acc.imported_at_ms > 0, "账号必须有毫秒级导入时间戳"
+
+    saved = json.loads(accounts_file.read_text())
+    row = saved["accounts"][0]
+    assert row.get("imported_at")
+    assert row.get("imported_at_ms", 0) > 0
+
+
+def test_legacy_account_without_import_timestamp_gets_fallback(tmp_path):
+    """存量账号（没有该字段）也要有时间戳 —— 用 created_at 兜底。"""
+    import account_pool
+
+    sess = tmp_path / "s.json"
+    sess.write_text(json.dumps({
+        "auth": {"accessToken": "at", "refreshToken": "rt"},
+        "account": {"uid": "uid-1"},
+    }), encoding="utf-8")
+    accounts_file = tmp_path / "accounts.json"
+    accounts_file.write_text(json.dumps({
+        "settings": {},
+        "accounts": [{
+            "id": "old", "label": "legacy",
+            "session_file": str(sess), "enabled": True,
+            "created_at": "2026-12-01 10:00:00",
+        }],
+    }), encoding="utf-8")
+
+    pool = account_pool.AccountPool.for_client(
+        codebuddy_client_demo.CodeBuddyClient(
+            "https://copilot.tencent.com", session_file=sess),
+        accounts_file=accounts_file)
+
+    acc = next(a for a in pool.accounts if a.id == "old")
+    assert acc.imported_at == "2026-12-01 10:00:00"
+    assert acc.imported_at_ms > 0
+
+
+def test_reauth_refreshes_import_timestamp(tmp_path):
+    """重新授权（导入新凭证）后，导入时间戳要刷新到「现在」。"""
+    import account_pool
+
+    sess = tmp_path / "s.json"
+    sess.write_text(json.dumps({
+        "auth": {"accessToken": "at", "refreshToken": "rt"},
+        "account": {"uid": "uid-1"},
+    }), encoding="utf-8")
+    accounts_file = tmp_path / "accounts.json"
+    accounts_file.write_text(json.dumps({
+        "settings": {},
+        "accounts": [{
+            "id": "old", "label": "legacy",
+            "session_file": str(sess), "enabled": True,
+            "created_at": "2026-01-01 00:00:00",
+            "imported_at": "2026-01-01 00:00:00",
+            "imported_at_ms": 1767225600000,
+        }],
+    }), encoding="utf-8")
+
+    pool = account_pool.AccountPool.for_client(
+        codebuddy_client_demo.CodeBuddyClient(
+            "https://copilot.tencent.com", session_file=sess),
+        accounts_file=accounts_file)
+
+    acc = next(a for a in pool.accounts if a.id == "old")
+    before = acc.imported_at_ms
+
+    pool.add_from_session({
+        "auth": {"accessToken": "at2", "refreshToken": "rt2",
+                 "domain": "www.codebuddy.cn"},
+        "account": {"uid": "uid-1", "nickname": "n"},
+    })
+
+    assert acc.imported_at_ms > before, "重新授权后导入时间戳必须刷新"
+    assert acc.imported_at_ms > 1767225600000
+
+
 def test_stale_main_session_must_not_overwrite_fresh_pool(tmp_path):
     """**主 session 陈旧**时，不能把它的旧凭证覆盖回号池。
 
     ## 这是踩过的真实坑
 
-    用户在控制台重新授权 → 新的、活的 RT 写进**号池**文件；而主 session
-    文件还是几个月前的老拷贝。此时两份 RT「不同」→ 若用「RT 不同 ⇒ 主 session
-    更新鲜」当判据，方向恰好相反 → 把**旧的死凭证**覆盖回号池 → 刚登录好的
-    账号立刻又掉登录（实测就是这个现象）。
+    用户在控制台重新授权 → 新的、活的 RT 写进**号池**文件；主 session 文件
+    还是几个月前的老拷贝。重启网关时若把主 session 当成「更新鲜」的那份 →
+    把**旧的死凭证**覆盖回号池 → 刚登录好的账号立刻又掉登录（实测必现）。
 
-    正确判据是**签发时间**（RT 的 iat claim）：主 session 更旧 → 不覆盖。
+    判据是**导入时间戳**（号池的 imported_at_ms vs 主 session 文件 mtime），
+    与凭证内容无关。
     """
     import account_pool
+    import time as _time
 
     uid = "uid-shared"
     pool_sess = tmp_path / "pool" / "9ff304df.json"
     main_sess = tmp_path / "main.json"
     pool_sess.parent.mkdir(parents=True, exist_ok=True)
-    # 号池 = 刚登录的新凭证（iat 较大）；主 session = 陈旧拷贝（iat 较小）
     pool_sess.write_text(json.dumps({
-        "auth": {"accessToken": _make_jwt(2000, "new-at"),
-                 "refreshToken": _make_jwt(2000, "new-rt"),
+        "auth": {"accessToken": "at-new", "refreshToken": "rt-new",
                  "domain": "www.codebuddy.cn"},
         "account": {"uid": uid, "nickname": "n"},
     }), encoding="utf-8")
     main_sess.write_text(json.dumps({
-        "auth": {"accessToken": _make_jwt(1000, "old-at"),
-                 "refreshToken": _make_jwt(1000, "old-rt"),
+        "auth": {"accessToken": "at-old", "refreshToken": "rt-old",
                  "domain": "www.codebuddy.cn"},
         "account": {"uid": uid, "nickname": "n"},
     }), encoding="utf-8")
+
+    # 主 session 文件的 mtime 拨到很久前（陈旧）
+    old = _time.time() - 30 * 24 * 3600
+    os.utime(main_sess, (old, old))
 
     accounts_file = tmp_path / "accounts.json"
     accounts_file.write_text(json.dumps({
@@ -493,6 +592,9 @@ def test_stale_main_session_must_not_overwrite_fresh_pool(tmp_path):
         "accounts": [{
             "id": "9ff304df", "label": "pooled",
             "session_file": str(pool_sess), "enabled": True,
+            # 号池的导入时间 = 现在（刚登录导入的）
+            "imported_at": "2026-12-29 09:56:27",
+            "imported_at_ms": int(_time.time() * 1000),
         }],
     }), encoding="utf-8")
 
@@ -502,13 +604,11 @@ def test_stale_main_session_must_not_overwrite_fresh_pool(tmp_path):
         main_client, accounts_file=accounts_file)
 
     assert len(pool.accounts) == 1
-    # 主 client 仍应重定向到号池文件（单一凭证源）
     assert str(main_client.session_file) == str(pool_sess)
-    # 但号池里的**新凭证必须保住** —— 不能被主 session 的旧凭证覆盖
     saved = json.loads(pool_sess.read_text())
-    assert saved["auth"]["refreshToken"] == _make_jwt(2000, "new-rt"), (
+    assert saved["auth"]["refreshToken"] == "rt-new", (
         "号池里的新凭证不得被主 session 的陈旧凭证覆盖")
-    assert saved["auth"]["accessToken"] == _make_jwt(2000, "new-at")
+    assert saved["auth"]["accessToken"] == "at-new"
 
 
 def test_fresh_main_session_wins_over_stale_pool(tmp_path):
@@ -517,21 +617,19 @@ def test_fresh_main_session_wins_over_stale_pool(tmp_path):
     与上一个测试互为镜像：两个方向都要对。
     """
     import account_pool
+    import time as _time
 
     uid = "uid-shared"
     pool_sess = tmp_path / "pool" / "9ff304df.json"
     main_sess = tmp_path / "main.json"
     pool_sess.parent.mkdir(parents=True, exist_ok=True)
-    # 号池 = 陈旧（iat 小）；主 session = 刚登录（iat 大）
     pool_sess.write_text(json.dumps({
-        "auth": {"accessToken": _make_jwt(1000, "old-at"),
-                 "refreshToken": _make_jwt(1000, "old-rt"),
+        "auth": {"accessToken": "at-old", "refreshToken": "rt-old",
                  "domain": "www.codebuddy.cn"},
         "account": {"uid": uid, "nickname": "n"},
     }), encoding="utf-8")
     main_sess.write_text(json.dumps({
-        "auth": {"accessToken": _make_jwt(2000, "new-at"),
-                 "refreshToken": _make_jwt(2000, "new-rt"),
+        "auth": {"accessToken": "at-new", "refreshToken": "rt-new",
                  "domain": "www.codebuddy.cn"},
         "account": {"uid": uid, "nickname": "n"},
     }), encoding="utf-8")
@@ -542,8 +640,15 @@ def test_fresh_main_session_wins_over_stale_pool(tmp_path):
         "accounts": [{
             "id": "9ff304df", "label": "pooled",
             "session_file": str(pool_sess), "enabled": True,
+            # 号池的导入时间 = 很久前（陈旧）
+            "imported_at": "2026-01-01 00:00:00",
+            "imported_at_ms": 1767225600000,
         }],
     }), encoding="utf-8")
+
+    # 主 session 文件刚被写过（mtime = 现在）→ 更新鲜
+    now = _time.time()
+    os.utime(main_sess, (now, now))
 
     main_client = codebuddy_client_demo.CodeBuddyClient(
         "https://copilot.tencent.com", session_file=main_sess)
@@ -551,9 +656,9 @@ def test_fresh_main_session_wins_over_stale_pool(tmp_path):
         main_client, accounts_file=accounts_file)
 
     saved = json.loads(pool_sess.read_text())
-    assert saved["auth"]["refreshToken"] == _make_jwt(2000, "new-rt"), (
+    assert saved["auth"]["refreshToken"] == "rt-new", (
         "主 session 是重新登录后的新凭证，必须覆盖号池里的旧 RT")
-    assert saved["auth"]["accessToken"] == _make_jwt(2000, "new-at")
+    assert saved["auth"]["accessToken"] == "at-new"
 
 
 def test_refresh_writes_expiry_metadata(tmp_path):

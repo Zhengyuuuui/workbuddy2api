@@ -109,6 +109,22 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _iso_to_ms(value: str | None) -> int:
+    """把「YYYY-MM-DD HH:MM:SS」（本地时区）解析成 epoch 毫秒。
+
+    解析不出来返回 0 —— 调用方据此知道「这个时间戳不可用」。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return int(time.mktime(time.strptime(text[:19], fmt)) * 1000)
+        except (ValueError, OverflowError):
+            continue
+    return 0
+
+
 def _atomic_write_json(path: pathlib.Path, payload: Any, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -413,6 +429,32 @@ class Account:
         except (TypeError, ValueError):
             self.daily_request_limit = 0
         self.created_at = str(data.get("created_at") or _now_iso())
+        # ── 导入时间戳 ──────────────────────────────────────────────
+        #
+        # 记录「这份凭证是什么时候被导入这个号池的」。这是**唯一可靠**的
+        # 「谁更新鲜」判据 —— 比「两份 RT 是否相同」可靠得多。
+        #
+        # ## 为什么必须有它
+        #
+        # 曾经用「两份 refreshToken 不同 ⇒ 新的那份更新鲜」当判据，方向会反：
+        # 主 session 文件里躺着几个月前的老拷贝，号池文件里是用户刚登录的
+        # 新凭证 —— 两份 RT「不同」成立，但「主 session 更新鲜」是错的 →
+        # 把**死的旧凭证**覆盖回号池 → 刚登录好的账号立刻又掉登录。
+        #
+        # 有了导入时间，判据变成「哪份导入得更晚」，与 RT 内容无关，
+        # 不会再因为「内容不同」而搞反方向。
+        #
+        # 两个字段：ISO 字符串（给人看）+ 毫秒整数（给机器比）。
+        self.imported_at = str(data.get("imported_at") or "")
+        try:
+            self.imported_at_ms = int(data.get("imported_at_ms") or 0)
+        except (TypeError, ValueError):
+            self.imported_at_ms = 0
+        if not self.imported_at:
+            # 老数据没有这个字段 → 用 created_at 兜底，保证存量账号也有时间戳
+            self.imported_at = self.created_at
+        if not self.imported_at_ms:
+            self.imported_at_ms = _iso_to_ms(self.imported_at)
         self.last_checkin = data.get("last_checkin") or None
         self.last_checkin_result = data.get("last_checkin_result") or None
         self.last_checkin_detail = data.get("last_checkin_detail") or None
@@ -450,6 +492,8 @@ class Account:
             "daily_token_limit": self.daily_token_limit,
             "daily_request_limit": self.daily_request_limit,
             "created_at": self.created_at,
+            "imported_at": self.imported_at,
+            "imported_at_ms": self.imported_at_ms,
             "last_checkin": self.last_checkin,
             "last_checkin_result": self.last_checkin_result,
             "last_checkin_detail": self.last_checkin_detail,
@@ -660,12 +704,15 @@ class AccountPool:
                     # 这时若把主 client 重定向到号池文件，等于把**刚拿到的活凭证
                     # 丢掉**、换回一份死凭证 —— 账号立刻又变成 401。
                     #
-                    # 所以判据是「谁的 refreshToken 更新」：主 session 的 RT 与
-                    # 号池的不同（= 更新鲜）时，把主 session **写回**号池文件
-                    # （以新覆盖旧），再重定向；否则直接重定向。
-                    if self._main_session_is_newer(client, acc):
+                    # 判据：主 session 文件的**最后写入时间** vs 号池账号的
+                    # **导入时间戳** —— 都是「这份凭证什么时候到达这个位置」。
+                    # 主 session 更晚 → 它才是活的那份，写回号池文件（以新
+                    # 覆盖旧），再重定向；否则只重定向、不覆盖。
+                    if self._main_session_is_newer(client, acc, legacy):
                         try:
                             self._write_session(acc, dict(getattr(client, "session", None) or {}))
+                            # 覆盖后号池拿到的是新的那份 → 刷新导入时间戳
+                            self._touch_imported_at(acc)
                         except Exception:
                             pass
                     self._repoint_client_session(client, acc.session_file)
@@ -742,30 +789,50 @@ class AccountPool:
         return 0
 
     @classmethod
-    def _main_session_is_newer(cls, client: Any, acc: Account) -> bool:
+    def _main_session_is_newer(cls, client: Any, acc: Account,
+                               main_session_file: str = "") -> bool:
         """判断主 session 的凭证是否比号池里那份**更新鲜**。
 
-        ## 为什么需要这个判据
+        ## 判据（按优先级）
 
-        主 session 文件与号池 session 文件可能是「同一个账号的两次登录」：
-        用户重新授权后，**新的** refreshToken 写进了其中一个文件，而另一个
-        文件里那份的 RT 早已被上游作废。
+        1. **导入时间戳**（首选）：主 session 文件的**最后写入时间** vs 号池
+           账号的 `imported_at_ms`。两者都是「这份凭证什么时候到达这个位置」，
+           语义完全可比，且不依赖任何凭证内容解析。
+        2. **签发时间**（兜底）：refreshToken 的 JWT `iat` claim。
 
-        这时若无条件把主 client 重定向到号池文件，等于**丢掉刚拿到的活凭证**
-        换回一份死的 —— 账号立刻又 401。
+        ## 为什么不能只看「两份 RT 是否不同」
 
-        判据：比较两份凭证的**签发时间**（见 `_session_issued_at`）。
-        主 session 更晚 → 它才是活的那份，写回号池文件（以新覆盖旧）。
+        那样方向会反：主 session 文件里躺着几个月前的老拷贝，号池文件里是
+        用户刚登录的新凭证 —— 两份 RT「不同」成立，但「主 session 更新鲜」
+        是错的 → 把**死的旧凭证**覆盖回号池 → 刚登录好的账号立刻又掉登录。
+        （实测踩过：重启网关必现。）
 
-        拿不到可比信息（签发时间都取不到）→ 返回 False（保守：直接重定向，
-        保持「单一凭证源」这个首要目标）。
+        ## 为什么不能只看「谁更新鲜」就无条件覆盖
+
+        覆盖是破坏性的 —— 用一份可能已作废的凭证替换一份活的。所以判据必须
+        可靠；拿不到可比信息时保守返回 False（只重定向，不覆盖）。
         """
-        main_at = cls._session_issued_at(getattr(client, "session", None) or {})
-        pool_at = cls._session_issued_at(
+        main_at = cls._file_mtime_ms(main_session_file)
+        pool_at = int(acc.imported_at_ms or 0)
+        if main_at and pool_at:
+            return main_at > pool_at
+        # 兜底：签发时间
+        main_iat = cls._session_issued_at(getattr(client, "session", None) or {})
+        pool_iat = cls._session_issued_at(
             (getattr(acc.client, "session", None) or {}) if acc.client else {})
-        if not main_at or not pool_at:
-            return False
-        return main_at > pool_at
+        if main_iat and pool_iat:
+            return main_iat > pool_iat
+        return False
+
+    @staticmethod
+    def _file_mtime_ms(path: str | None) -> int:
+        """文件最后写入时间（epoch 毫秒），读不到返回 0。"""
+        if not path:
+            return 0
+        try:
+            return int(pathlib.Path(path).expanduser().stat().st_mtime * 1000)
+        except OSError:
+            return 0
 
     # ------------------------------------------------------------------ 持久化
 
@@ -932,6 +999,9 @@ class AccountPool:
             "checkin_checked_today": self._checked_today(acc),
             "credits": self._credits_cache.get(acc.id),
             "created_at": acc.created_at,
+            # 导入时间戳：这份凭证是什么时候进号池的
+            "imported_at": acc.imported_at,
+            "imported_at_ms": acc.imported_at_ms,
             "session_file": session_file,
         }
 
@@ -1038,6 +1108,9 @@ class AccountPool:
                 target.last_error_at = None
                 # 重新授权成功 → 会话已恢复，清掉「需重新授权」标记
                 target.needs_reauth = False
+                # 重新授权 = 导入了一份**新**凭证 → 刷新导入时间戳。
+                # 这是「谁更新鲜」的唯一可靠判据（见 Account.imported_at）。
+                self._touch_imported_at(target)
                 self._save()
                 return self.public_account(target)
             acc_id = hashlib.sha1(f"{self.realm}:{uid or token[:40]}".encode()).hexdigest()[:8]
@@ -1059,6 +1132,8 @@ class AccountPool:
                 "session_file": session_file,
                 "enabled": True,
             })
+            # 新导入 → 记录导入时间戳
+            self._touch_imported_at(acc)
             if self.client_factory and session_file:
                 try:
                     acc.client = self.client_factory(session_file)
@@ -1072,6 +1147,16 @@ class AccountPool:
             self._write_session(acc, session)
             self._save()
             return self.public_account(acc)
+
+    @staticmethod
+    def _touch_imported_at(acc: Account) -> None:
+        """刷新账号的导入时间戳到「现在」。
+
+        每次导入 / 重新授权一份新凭证时调用。判据是「哪份导入得更晚」，
+        与凭证内容无关 —— 不会因为「两份 RT 不同」而把方向搞反。
+        """
+        acc.imported_at = _now_iso()
+        acc.imported_at_ms = int(time.time() * 1000)
 
     def _write_session(self, acc: Account, session: dict[str, Any]) -> None:
         if acc.session_file:
