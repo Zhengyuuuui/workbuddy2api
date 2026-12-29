@@ -520,6 +520,62 @@ def test_subsecond_mtime_jitter_must_not_flip_decision(tmp_path):
         "同一份凭证不得因为 mtime 的亚秒抖动而被判成「主 session 更新鲜」")
 
 
+def test_main_client_and_pool_share_one_client_object(tmp_path):
+    """主 client 与号池账号必须**共用同一个 client 对象**。
+
+    ## 为什么要共用对象（而不只是共用文件）
+
+    只共用文件时两边各持一份**内存快照**。重新授权后号池那份是新凭证，
+    主 client 那份仍是旧的（已作废的 RT）—— 若主 client 之后触发 refresh，
+    它会把**作废的 RT** 送上游，再把结果写回同一个文件 → 刚登录好的账号
+    **又被作废一次**。
+
+    共用对象后，两边看到的永远是同一份内存状态。
+    """
+    import account_pool
+
+    main_sess = tmp_path / "main.json"
+    pool_sess = tmp_path / "pool" / "9ff304df.json"
+    pool_sess.parent.mkdir(parents=True, exist_ok=True)
+    for path in (main_sess, pool_sess):
+        path.write_text(json.dumps({
+            "auth": {"accessToken": "at-old", "refreshToken": "rt-old",
+                     "domain": "www.codebuddy.cn"},
+            "account": {"uid": "uid-1", "nickname": "n"},
+        }), encoding="utf-8")
+
+    accounts_file = tmp_path / "accounts.json"
+    accounts_file.write_text(json.dumps({
+        "settings": {},
+        "accounts": [{
+            "id": "9ff304df", "label": "pooled",
+            "session_file": str(pool_sess), "enabled": True,
+        }],
+    }), encoding="utf-8")
+
+    main_client = codebuddy_client_demo.CodeBuddyClient(
+        "https://copilot.tencent.com", session_file=main_sess)
+    pool = account_pool.AccountPool.for_client(main_client, accounts_file=accounts_file)
+
+    acc = pool.accounts[0]
+    assert acc.client is main_client, (
+        "主 client 与号池账号必须共用同一个 client 对象，否则内存里会分叉")
+
+    # 重新授权 → 新凭证必须同时出现在两边
+    pool.add_from_session({
+        "auth": {"accessToken": "at-new", "refreshToken": "rt-new",
+                 "domain": "www.codebuddy.cn"},
+        "account": {"uid": "uid-1", "nickname": "n"},
+    })
+
+    main_rt = (main_client.session.get("auth") or {}).get("refreshToken")
+    pool_rt = (acc.client.session.get("auth") or {}).get("refreshToken")
+    disk_rt = json.loads(pool_sess.read_text())["auth"]["refreshToken"]
+    assert main_rt == "rt-new", "主 client 必须看到新凭证"
+    assert pool_rt == "rt-new", "号池 client 必须看到新凭证"
+    assert disk_rt == "rt-new", "session 文件必须写入新凭证"
+
+
 def test_account_has_import_timestamp(tmp_path):
     """每个账号都要有**导入时间戳**（ISO + 毫秒），落盘并可读回。"""
     import account_pool

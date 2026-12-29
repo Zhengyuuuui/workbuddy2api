@@ -716,6 +716,17 @@ class AccountPool:
                         except Exception:
                             pass
                     self._repoint_client_session(client, acc.session_file)
+                    # ⚠️ 主 client 与号池账号必须**共用同一个对象**，不只是共用
+                    # 同一个文件。
+                    #
+                    # 只共用文件时，两边各持一份**内存快照**。重新授权后号池
+                    # 那份是新的，主 client 那份仍是旧的（死 RT）—— 若主 client
+                    # 之后触发 refresh，它会把**作废的 RT** 送上游，再把结果
+                    # 写回同一个文件 → 刚登录好的账号又被作废一次。
+                    #
+                    # 共用对象后：任何一方 refresh / 重新授权，两边看到的是同一
+                    # 份内存状态 → 单一凭证源在内存层面也成立。
+                    self._share_client_with_account(client, acc)
                     return
         if token:
             acc_id = "default"
@@ -732,6 +743,33 @@ class AccountPool:
             acc.client = client
             self.accounts.append(acc)
             self._save()
+
+    @staticmethod
+    def _share_client_with_account(client: Any, acc: Account) -> None:
+        """让主 client 与号池账号**共用同一个 client 对象**。
+
+        ## 为什么不只是「共用同一个文件」
+
+        只共用文件时，两边各持一份**内存快照**：
+
+          * 重新授权 → 号池账号那份是新凭证，主 client 那份仍是旧的；
+          * 主 client 之后若触发 refresh → 把**已作废的 RT** 送上游，
+            再把结果写回同一个文件 → 刚登录好的账号**又被作废一次**。
+
+        共用对象后，任何一方 refresh / 重新授权，两边看到的是同一份内存状态
+        → 「单一凭证源」在内存层面也成立，不会再分叉。
+
+        ## 为什么直接「号池改用主 client」
+
+        号池自己创建的 client 实例（`acc.client`）可以整个丢弃 ——
+        `_repoint_client_session()` 已经把主 client 的 session_file 指向了
+        号池的 session 文件，两边本来就是同一份凭证，只是内存里各存了一份。
+        保留一个对象就彻底消除分叉的可能。
+        """
+        try:
+            acc.client = client
+        except Exception:
+            pass
 
     def _repoint_client_session(self, client: Any, session_file: str) -> None:
         """把一个 client 改绑到另一个 session 文件（共用同一份凭证）。
