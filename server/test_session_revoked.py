@@ -194,6 +194,85 @@ def test_acquire_raises_session_revoked_when_all_revoked(tmp_path):
     assert "撤销" in str(exc.value)
 
 
+def test_public_account_available_excludes_needs_reauth(tmp_path):
+    """`available` 必须把 `needs_reauth` 算进去。
+
+    ## 为什么
+
+    `needs_reauth` 的账号会被 `acquire()` **跳过**（拿不到号）。若 `available`
+    不把它算进去，控制台会显示「可用」，但实际请求永远轮不到它 —— 看起来
+    像号池空了，却没人被跳过，很难排查。
+    """
+    pool = _make_pool(tmp_path)
+    acc = pool.accounts[0]
+    assert pool.public_account(acc)["available"] is True
+
+    acc.needs_reauth = True
+    info = pool.public_account(acc)
+    assert info["available"] is False, (
+        "needs_reauth 的账号不在池的可用名单里，available 必须为 False")
+    assert info["needs_reauth"] is True
+
+
+def test_keepalive_12153_goes_through_fail_counter(tmp_path):
+    """保活刷新撞 12153 时，必须走**同一套连续计数**。
+
+    ## 为什么
+
+    保活是唯一会**主动**发 refresh 的路径。若它撞 12153（RT 被上游作废）
+    却只记一条普通错误，不计入连续失败计数，账号就永远不会进入
+    `needs_reauth` 状态 → 控制台看不出这个号已经死了 → 请求时才 401。
+
+    两条路径（上游 401 / 保活 refresh 被拒）共用计数器，阈值都是 2。
+    """
+    class _KeepaliveClient(_FakeClient):
+        def keepalive_due(self, **kwargs) -> bool:
+            return True
+
+        def refresh(self) -> bool:
+            self.refreshed = True
+            raise RuntimeError(
+                'HTTP 401 /v2/plugin/auth/token/refresh: {"code":12153,'
+                '"msg":"12153:refresh token failed:idsvc token: invalid_grant:'
+                ' refresh token revoked (http 401)"}')
+
+    pool = _make_pool(tmp_path)
+    acc = pool.accounts[0]
+    acc.client = _KeepaliveClient()
+
+    pool._maybe_keepalive()
+
+    # 单次 → 只计数，不杀号
+    assert acc.auth_fail_count == 1, "保活的 12153 必须计入连续失败计数"
+    assert acc.needs_reauth is False, "单次不杀号"
+
+    # 第二次 → 判死
+    pool._maybe_keepalive()
+    assert acc.auth_fail_count == 2
+    assert acc.needs_reauth is True, "连续两次后必须标记需重新授权"
+
+
+def test_keepalive_zero_request_when_not_due(tmp_path):
+    """保活绝大多数轮次应当**零请求**。
+
+    否则保活本身变成持续暴露在风控下的流量 —— 而且每次 refresh 都会轮换
+    RT，反而增加凭证作废的风险。
+    """
+    class _NotDueClient(_FakeClient):
+        def keepalive_due(self, **kwargs) -> bool:
+            return False
+
+    pool = _make_pool(tmp_path)
+    acc = pool.accounts[0]
+    acc.client = _NotDueClient()
+
+    pool._maybe_keepalive()
+
+    assert acc.client.refreshed is False, "不需要保活时不得发 refresh"
+    summary = pool._last_keepalive_summary or []
+    assert summary == [], f"零请求时摘要应为空，实际: {summary}"
+
+
 def test_public_account_exposes_needs_reauth(tmp_path):
     pool = _make_pool(tmp_path)
     acc = pool.accounts[0]
