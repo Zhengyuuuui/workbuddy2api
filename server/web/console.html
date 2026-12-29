@@ -247,7 +247,10 @@
   .empty .big{font-size:28px;margin-bottom:6px;opacity:.6}
 
   /* ============ 账号卡片 ============ */
-  .acc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+  /* align-items:start 很关键：grid 默认 stretch 会把同一行所有卡片
+     拉到和最高卡片一样高 —— 一旦某张卡出现长错误文本，整行就被拉长，
+     其它卡底部出现大片空白（布局「扭曲拉长」的根因）。 */
+  .acc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px;align-items:start;align-content:start}
   .acc{
     background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);
     box-shadow:var(--shadow);padding:15px 16px;display:flex;flex-direction:column;gap:11px;min-width:0;
@@ -260,9 +263,10 @@
     border:1px solid color-mix(in srgb,var(--brand) 22%,transparent);
   }
   .acc-name{font-weight:650;font-size:13.5px;letter-spacing:-.01em;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-  .acc-sub{color:var(--text-3);font-size:12px;margin-top:2px;word-break:break-all}
+  .acc-sub{color:var(--text-3);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
   .acc-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-left:auto}
   .acc-meta{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;font-size:12px;border-top:1px solid var(--line);padding-top:10px}
+  .acc-meta > div{min-width:0}
   .acc-meta .k{color:var(--text-3);font-size:11px;font-weight:600}
   .acc-meta .v{font-size:12px;margin-top:1px;word-break:break-word}
   .limit-line{display:flex;align-items:center;gap:8px;font-size:12px;margin-top:4px}
@@ -270,7 +274,11 @@
   .limit-line .n{font-variant-numeric:tabular-nums;flex:1}
   .acc-err{
     background:var(--bad-soft);border:1px solid color-mix(in srgb,var(--bad) 26%,transparent);
-    color:var(--bad);border-radius:9px;padding:7px 9px;font-size:12px;word-break:break-word;
+    color:var(--bad);border-radius:9px;padding:7px 9px;font-size:12px;
+    /* 上游原始错误可能很长（含 requestId 等 JSON）。不设上限会把整张卡
+       撑到极高；设一个可滚动上限，并允许任意长 token 折行，避免横向溢出。 */
+    max-height:132px;overflow-y:auto;overflow-wrap:anywhere;word-break:break-word;
+    line-height:1.55;overscroll-behavior:contain;
   }
 
   /* ============ Toast ============ */
