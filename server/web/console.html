@@ -936,6 +936,8 @@
           <div class="acc-actions">
             ${a.needs_reauth ? `<button class="btn sm primary" data-act="reauth" data-id="${esc(a.id)}" data-realm="${esc(realm)}" title="重新授权登录该账号">重新授权</button>` : ""}
             <button class="btn sm" data-act="checkin" data-id="${esc(a.id)}" data-realm="${esc(realm)}" title="立即签到">签到</button>
+            <button class="btn sm ${a.checkin_only ? "primary" : ""}" data-act="toggle-checkin-only-btn" data-id="${esc(a.id)}" data-realm="${esc(realm)}"
+                    title="${a.checkin_only ? "该账号当前只用于每日签到，点击恢复它参与对话" : "设为「仅签到」：该账号不再接收对话流量，只用于每日签到领积分（可降低上游风控风险）"}">${a.checkin_only ? "取消仅签到" : "仅签到"}</button>
             <button class="btn sm" data-act="edit" data-id="${esc(a.id)}" data-realm="${esc(realm)}">编辑</button>
             <button class="btn sm danger" data-act="delete" data-id="${esc(a.id)}" data-realm="${esc(realm)}">删除</button>
           </div>
@@ -996,6 +998,25 @@
     if (!btn) return;
     const act = btn.dataset.act, id = btn.dataset.id, realm = btn.dataset.realm || "cn";
     if (act === "edit") return openEditModal(findAccount(id, realm));
+    if (act === "toggle-checkin-only-btn") {
+      const acc = findAccount(id, realm);
+      if (!acc) return;
+      const next = !acc.checkin_only;
+      btn.disabled = true;
+      try {
+        await apiRealm(acc.realm, `/api/accounts/${encodeURIComponent(id)}`, {
+          method:"PATCH", body: JSON.stringify({checkin_only: next})
+        });
+        toast(next
+          ? `「${acc.label}」已设为仅签到：不再接收对话流量，只用于每日签到`
+          : `「${acc.label}」已恢复参与对话`, "ok", 3200);
+        await loadAccounts(); await loadOverview(false);
+      } catch (err) {
+        btn.disabled = false;
+        toast(`更新失败：${err.message}`, "bad");
+      }
+      return;
+    }
     if (act === "delete") {
       const acc = findAccount(id, realm);
       if (!acc) return;
