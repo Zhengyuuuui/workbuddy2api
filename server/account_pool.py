@@ -501,6 +501,20 @@ class Account:
             self.daily_request_limit = max(0, int(data.get("daily_request_limit") or 0))
         except (TypeError, ValueError):
             self.daily_request_limit = 0
+        # ── 签到专用账号（不参与 chat）────────────────────────────
+        #
+        # 有些账号只想用来**每日签到**领积分，不希望它被 chat 流量用到。
+        # 理由有两个，都很实际：
+        #
+        #   1. **风控隔离**：上游的风控是按账号算的。chat 请求频率高、形态复杂，
+        #      容易触发「异常行为」判定（实测 Globe 的 45cd4be4 就是被 403/11140
+        #      封掉的）。签到是一天 2 次的低频请求，风控风险低得多。
+        #   2. **保留独立会话**：签到专用号可以有自己的 session 文件，
+        #      和主号池完全隔离 —— 主号掉登录不影响签到号。
+        #
+        # 置 True 后：该账号**不会**被 chat 的账号池选中，但**会**参与
+        # 自动签到、余额查询、保活刷新。
+        self.checkin_only = bool(data.get("checkin_only", False))
         self.created_at = str(data.get("created_at") or _now_iso())
         # ── 导入时间戳 ──────────────────────────────────────────────
         #
@@ -564,6 +578,7 @@ class Account:
             "enabled": self.enabled,
             "daily_token_limit": self.daily_token_limit,
             "daily_request_limit": self.daily_request_limit,
+            "checkin_only": self.checkin_only,
             "created_at": self.created_at,
             "imported_at": self.imported_at,
             "imported_at_ms": self.imported_at_ms,
@@ -1095,6 +1110,9 @@ class AccountPool:
         # ⚠️ needs_reauth 的账号**会被 acquire 跳过**（拿不到号），所以
         # 「available」必须把它算进去 —— 否则控制台显示「可用」但实际请求
         # 永远轮不到它，看起来像号池空了却没人被跳过。
+        #
+        # 同理，「仅签到」账号**不参与 chat**，但它对签到/余额是有用的，
+        # 所以 available 也应为 True —— 只是要标明它不服务 chat。
         available = bool(acc.enabled and acc.client is not None and not blocked
                          and not acc.needs_reauth)
         return {
@@ -1106,6 +1124,7 @@ class AccountPool:
             "available": available,
             "blocked": bool(blocked),
             "blocked_reason": blocked,
+            "checkin_only": acc.checkin_only,
             "daily_token_limit": acc.daily_token_limit,
             "daily_request_limit": acc.daily_request_limit,
             "usage": {
@@ -1165,6 +1184,9 @@ class AccountPool:
                 acc.label = str(patch.get("label") or "").strip()[:80]
             if "enabled" in patch:
                 acc.enabled = bool(patch.get("enabled"))
+            if "checkin_only" in patch:
+                # 「仅签到」：不参与 chat 轮询，但照常签到 / 查余额 / 保活。
+                acc.checkin_only = bool(patch.get("checkin_only"))
             for key in ("daily_token_limit", "daily_request_limit"):
                 if key in patch:
                     raw = patch.get(key)
@@ -1643,9 +1665,20 @@ class AccountPool:
             exclude = set(exclude_ids or ())
             enabled = [a for a in self.accounts
                        if a.enabled and a.id not in exclude and a.client is not None]
+            # 签到专用账号不参与 chat：把它排除在 chat 候选之外，
+            # 但**不**算进「没有账号」的判定（它只是不服务 chat，
+            # 仍然服务签到 / 余额查询 / 保活）。
+            chat_enabled = [a for a in enabled if not a.checkin_only]
             if not enabled:
                 raise AccountPoolError("没有可用账号：请先在控制台添加并启用账号",
                                        status_code=503, error_type="no_account")
+            if not chat_enabled:
+                raise AccountPoolError(
+                    "没有可用于对话的账号：所有账号都被设为「仅签到」。"
+                    "请在控制台「账号」页关闭某个账号的「仅签到」开关，"
+                    "或先添加一个普通账号。",
+                    status_code=503, error_type="no_account")
+            enabled = chat_enabled
             allowed: list[Account] = []
             blocked: list[tuple[Account, str]] = []
             revoked: list[Account] = []

@@ -953,6 +953,14 @@
             </label>
           </div>
           <div>
+            <div class="k">仅签到</div>
+            <label class="split" style="gap:6px;cursor:pointer;margin-top:2px"
+                   title="开启后该账号不参与对话请求，只用于每日签到领积分（降低风控风险）">
+              <input type="checkbox" data-act="toggle-checkin-only" data-id="${esc(a.id)}" data-realm="${esc(realm)}" ${a.checkin_only ? "checked" : ""} style="width:16px;height:16px">
+              <span>${a.checkin_only ? "仅签到" : "否"}</span>
+            </label>
+          </div>
+          <div>
             <div class="k">Token 有效期</div>
             <div class="v">${tokenExpiryCell(a)}</div>
           </div>
@@ -1020,13 +1028,20 @@
   });
 
   document.addEventListener("change", async (e) => {
-    const el = e.target.closest('input[data-act="toggle"]');
+    const el = e.target.closest('input[data-act="toggle"], input[data-act="toggle-checkin-only"]');
     if (!el) return;
+    // 「仅签到」开关：只改 checkin_only，不碰 enabled。
+    const isCheckinOnly = el.dataset.act === "toggle-checkin-only";
+    const body = isCheckinOnly
+      ? {checkin_only: el.checked}
+      : {enabled: el.checked};
     try {
       await apiRealm(el.dataset.realm || "cn", `/api/accounts/${encodeURIComponent(el.dataset.id)}`, {
-        method:"PATCH", body: JSON.stringify({enabled: el.checked})
+        method:"PATCH", body: JSON.stringify(body)
       });
-      toast(el.checked ? "已启用账号" : "已停用账号", "ok", 1800);
+      toast(isCheckinOnly
+        ? (el.checked ? "已设为仅签到（不参与对话）" : "已恢复参与对话")
+        : (el.checked ? "已启用账号" : "已停用账号"), "ok", 2200);
       await loadAccounts(); await loadOverview(false);
     } catch (err) { el.checked = !el.checked; toast(`更新失败：${err.message}`, "bad"); }
   });
